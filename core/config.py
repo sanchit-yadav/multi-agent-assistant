@@ -1,38 +1,38 @@
-import os
-import streamlit as st
-from dotenv import load_dotenv
-from groq import Groq
-import google.generativeai as genai
+from functools import lru_cache
+from pydantic_settings import BaseSettings, SettingsConfigDict
 
-load_dotenv()
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(env_file=".env", case_sensitive=False, extra="ignore")
+    groq_api_key:        str
+    gemini_api_key:      str
+    tavily_api_key:      str
+    langsmith_api_key:   str  = ""
+    langsmith_project:   str  = "multi-agent-assistant"
+    langfuse_public_key: str  = ""
+    langfuse_secret_key: str  = ""
+    langfuse_host:       str  = "http://localhost:3000"
+    supabase_url:        str  = ""
+    supabase_key:        str  = ""
+    database_url:        str  = "sqlite+aiosqlite:///./agent.db"
+    redis_url:           str  = "redis://localhost:6379/0"
+    qdrant_url:          str  = "http://localhost:6333"
+    qdrant_collection:   str  = "agent_memory"
+    app_env:             str  = "development"
+    app_secret_key:      str  = "change-me"
+    demo_mode:           bool = False
+    groq_model:          str  = "llama-3.3-70b-versatile"
+    gemini_model:        str  = "gemini-2.5-flash"
 
-def get_secret(key: str) -> str:
-    # Try Streamlit secrets first (cloud), then .env (local)
-    try:
-        return st.secrets[key]
-    except Exception:
-        return os.getenv(key, "")
+    @property
+    def is_production(self) -> bool:
+        return self.app_env == "production"
 
-GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
-TAVILY_API_KEY = os.getenv("TAVILY_API_KEY", "")
-GROQ_API_KEY   = os.getenv("GROQ_API_KEY", "")
+    @property
+    def is_development(self) -> bool:
+        return self.app_env in ("development", "test")
 
-if not GEMINI_API_KEY:
-    raise ValueError("❌  GEMINI_API_KEY missing in .env")
-if not GROQ_API_KEY:
-    raise ValueError("❌  GROQ_API_KEY missing in .env")
-if not TAVILY_API_KEY:
-    raise ValueError("❌  TAVILY_API_KEY missing in .env")
+@lru_cache
+def get_settings() -> Settings:
+    return Settings()
 
-genai.configure(api_key=GEMINI_API_KEY)
-
-# Groq client
-try:
-    from groq import Groq
-    groq_client = Groq(api_key=GROQ_API_KEY)
-except ImportError:
-    raise ImportError("❌  groq package not installed. Run: pip install groq")
-
-# Gemini fallback model (used when Groq fails)
-GROQ_MODEL   = "llama-3.3-70b-versatile"
-GEMINI_MODEL = "gemini-2.5-flash"
+settings = get_settings()

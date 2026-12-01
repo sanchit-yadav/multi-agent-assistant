@@ -1,0 +1,132 @@
+
+services:
+
+  # ── FastAPI backend ──────────────────────────────────────────────────────────
+  api:
+    build: .
+    container_name: agent_api
+    ports:
+      - "8000:8000"
+    environment:
+      - APP_ENV=${APP_ENV:-development}
+      - GROQ_API_KEY=${GROQ_API_KEY}
+      - GEMINI_API_KEY=${GEMINI_API_KEY}
+      - TAVILY_API_KEY=${TAVILY_API_KEY}
+      - LANGSMITH_API_KEY=${LANGSMITH_API_KEY}
+      - LANGSMITH_PROJECT=${LANGSMITH_PROJECT}
+      - LANGFUSE_PUBLIC_KEY=${LANGFUSE_PUBLIC_KEY}
+      - LANGFUSE_SECRET_KEY=${LANGFUSE_SECRET_KEY}
+      - LANGFUSE_HOST=http://langfuse:3000
+      - DATABASE_URL=postgresql+asyncpg://agent:agent@postgres:5432/agentdb
+      - REDIS_URL=redis://redis:6379/0
+      - QDRANT_URL=http://qdrant:6333
+      - DEMO_MODE=${DEMO_MODE:-true}
+    volumes:
+      - ./auth:/app/auth        # Google OAuth credentials
+      - ./logs:/app/logs
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      qdrant:
+        condition: service_started
+    restart: unless-stopped
+    networks:
+      - agent_network
+
+  # ── Streamlit UI ──────────────────────────────────────────────────────────
+  ui:
+    build: .
+    container_name: agent_ui
+    ports:
+      - "8501:8501"
+    environment:
+      - API_URL=http://api:8000
+      - APP_ENV=${APP_ENV:-development}
+    command: streamlit run app.py --server.port 8501 --server.address 0.0.0.0
+    depends_on:
+      - api
+    restart: unless-stopped
+    networks:
+      - agent_network
+
+  # ── PostgreSQL ─────────────────────────────────────────────────────────────
+  postgres:
+    image: postgres:16-alpine
+    container_name: agent_postgres
+    environment:
+      POSTGRES_USER:     agent
+      POSTGRES_PASSWORD: agent
+      POSTGRES_DB:       agentdb
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    ports:
+      - "5432:5432"
+    healthcheck:
+      test:     ["CMD-SHELL", "pg_isready -U agent -d agentdb"]
+      interval: 10s
+      timeout:  5s
+      retries:  5
+    restart: unless-stopped
+    networks:
+      - agent_network
+
+  # ── Redis ──────────────────────────────────────────────────────────────────
+  redis:
+    image: redis:7-alpine
+    container_name: agent_redis
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    command: redis-server --appendonly yes --maxmemory 256mb --maxmemory-policy allkeys-lru
+    healthcheck:
+      test:     ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout:  5s
+      retries:  5
+    restart: unless-stopped
+    networks:
+      - agent_network
+
+  # ── Qdrant vector database ─────────────────────────────────────────────────
+  qdrant:
+    image: qdrant/qdrant:latest
+    container_name: agent_qdrant
+    ports:
+      - "6333:6333"
+      - "6334:6334"
+    volumes:
+      - qdrant_data:/qdrant/storage
+    restart: unless-stopped
+    networks:
+      - agent_network
+
+  # ── Langfuse (self-hosted observability) ──────────────────────────────────
+  langfuse:
+    image: langfuse/langfuse:2
+    container_name: agent_langfuse
+    ports:
+      - "3000:3000"
+    environment:
+      DATABASE_URL:        postgresql://agent:agent@postgres:5432/agentdb
+      NEXTAUTH_SECRET:     change-me-in-production
+      NEXTAUTH_URL:        http://localhost:3000
+      SALT:                change-me-in-production
+      TELEMETRY_ENABLED:   "false"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: unless-stopped
+    networks:
+      - agent_network
+
+volumes:
+  postgres_data:
+  redis_data:
+  qdrant_data:
+
+networks:
+  agent_network:
+    driver: bridge

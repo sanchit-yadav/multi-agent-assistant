@@ -1,125 +1,154 @@
-import json
-from core.config import groq_client, GROQ_MODEL
-from core.guardrails import validate_user_input
-from agents.email_agent    import EmailAgent
-from agents.research_agent import ResearchAgent
-from agents.calendar_agent import CalendarAgent
-from agents.travel_agent   import TravelAgent
+import json, operator
+from typing import TypedDict, Annotated, Literal, Optional, Any
+
+from langgraph.graph import StateGraph, END
+from langchain_groq import ChatGroq
+from langchain_core.messages import HumanMessage, SystemMessage, AIMessage
+
+from core.config import settings
+from core.logger import logger
+from core.pydantic_schemas import RoutingDecision
+
+
+class AgentState(TypedDict):
+    messages:       Annotated[list, operator.add]
+    current_agent:  str
+    user_input:     str
+    agent_output:   str
+    collaborate:    bool
+    next_agent:     Optional[str]
+    step1_agent:    Optional[str]
+    step1_reply:    Optional[str]
+    step2_agent:    Optional[str]
+    step2_reply:    Optional[str]
+    routing_reason: str
+    error:          Optional[str]
+
+
+_router_llm = ChatGroq(
+    api_key=settings.groq_api_key, model=settings.groq_model,
+    temperature=0.1, max_tokens=120,
+)
 
 ROUTE_PROMPT = """You are an intent classifier for a multi-agent assistant.
-Classify the user message into exactly one of these agents.
-Reply ONLY with valid JSON — no explanation, no markdown, just JSON:
-{"agent": "<name>", "reason": "<one short sentence>"}
+Reply ONLY with valid JSON:
+{"agent": "<name>", "reason": "<one sentence>", "collaborate": false, "next_agent": null}
 
-Agent options:
-- "email"    → writing, sending, reading, replying to emails
-- "research" → questions, facts, summaries, news, explanations, comparisons
-- "calendar" → scheduling, meetings, events, reminders, time planning
-- "travel"   → trips, destinations, itineraries, hotels, maps, places to visit
-
-If the message clearly needs TWO agents working together
-(e.g. "research X and add it to my calendar", "find flights and email me the itinerary"),
-reply with the FIRST agent that should act, and add "collaborate": true plus
-"next_agent": "<second agent name>" to the JSON.
-Example: {"agent": "research", "reason": "needs research first", "collaborate": true, "next_agent": "calendar"}
-Only set collaborate=true when the message truly requires both steps."""
+If message needs TWO agents, set collaborate=true and next_agent to the second agent.
+Agents: "email" | "research" | "calendar" | "travel"
+"""
 
 
-class Orchestrator:
-    def __init__(self):
-        self.agents = {
-            "email":    EmailAgent(),
-            "research": ResearchAgent(),
-            "calendar": CalendarAgent(),
-            "travel":   TravelAgent(),
-        }
+def router_node(state: AgentState) -> AgentState:
+    try:
+        response = _router_llm.invoke([
+            SystemMessage(content=ROUTE_PROMPT),
+            HumanMessage(content=state["user_input"]),
+        ])
+        raw  = response.content.strip().replace("```json","").replace("```","").strip()
+        data = json.loads(raw)
+        d    = RoutingDecision(**data)
+        logger.info(f"Routed to {d.agent} — {d.reason}")
+        return {**state, "current_agent": d.agent, "routing_reason": d.reason,
+                "collaborate": d.collaborate, "next_agent": d.next_agent}
+    except Exception as e:
+        logger.warning(f"Routing failed: {e}")
+        return {**state, "current_agent": "research",
+                "routing_reason": "Routing error — defaulting to research",
+                "collaborate": False, "next_agent": None, "error": str(e)}
 
-    def detect_agent(self, message: str) -> tuple:
-        """Returns (agent_name, reason). Used by simple single-agent routing."""
-        data = self._classify(message)
-        return data.get("agent", "research"), data.get("reason", "")
 
-    def detect_full(self, message: str) -> dict:
-        """Returns the full classification dict, including collaborate/next_agent flags."""
-        return self._classify(message)
+def _run_agent(agent_class, state: AgentState, label: str) -> AgentState:
+    agent = agent_class()
+    reply = agent.chat(state["user_input"])
+    return {**state, "agent_output": reply, "step1_agent": label, "step1_reply": reply}
 
-    def _classify(self, message: str) -> dict:
-        try:
-            response = groq_client.chat.completions.create(
-                model       = GROQ_MODEL,
-                messages    = [
-                    {"role": "system", "content": ROUTE_PROMPT},
-                    {"role": "user",   "content": message},
-                ],
-                temperature = 0.1,
-                max_tokens  = 120,
-            )
-            raw = response.choices[0].message.content.strip()
-            raw = raw.replace("```json", "").replace("```", "").strip()
-            data = json.loads(raw)
-            if data.get("agent") not in self.agents:
-                data["agent"] = "research"
-            return data
-        except json.JSONDecodeError:
-            return {"agent": "research", "reason": "Could not classify — defaulting to Research"}
-        except Exception as e:
-            return {"agent": "research", "reason": f"Routing error ({str(e)[:60]}) — defaulting to Research"}
 
-    def route(self, message: str):
-        """Single-agent routing — validates input first, then dispatches."""
-        is_valid, clean_message, validation_msg = validate_user_input(message)
-        if not is_valid:
-            class _StubAgent:
-                name     = "Guardrail"
-                provider = "Input Validator"
-            return _StubAgent(), validation_msg, "Blocked by input validation"
+def email_node(state):
+    from agents.email_agent import EmailAgent
+    return _run_agent(EmailAgent, state, "Email Agent")
 
-        name, reason = self.detect_agent(clean_message)
-        agent = self.agents[name]
-        reply = agent.chat(clean_message)
-        return agent, reply, reason
+def research_node(state):
+    from agents.research_agent import ResearchAgent
+    return _run_agent(ResearchAgent, state, "Research Agent")
 
-    def collaborate(self, message: str) -> dict:
-        """
-        Agent-to-agent collaboration.
-        Step 1: First agent (e.g. Research) handles the message.
-        Step 2: Its output is handed to a second agent (e.g. Calendar) as added
-                context, which then takes its own action.
-        Returns a dict describing both steps for the UI to render.
-        """
-        is_valid, clean_message, validation_msg = validate_user_input(message)
-        if not is_valid:
-            return {
-                "collaborated": False,
-                "step1_agent": "Guardrail", "step1_reply": validation_msg,
-                "step2_agent": None, "step2_reply": None,
-            }
+def calendar_node(state):
+    from agents.calendar_agent import CalendarAgent
+    return _run_agent(CalendarAgent, state, "Calendar Agent")
 
-        classification = self._classify(clean_message)
-        first_name  = classification.get("agent", "research")
-        will_collab = classification.get("collaborate", False)
-        second_name = classification.get("next_agent")
+def travel_node(state):
+    from agents.travel_agent import TravelAgent
+    return _run_agent(TravelAgent, state, "Travel Agent")
 
-        first_agent = self.agents[first_name]
-        first_reply = first_agent.chat(clean_message)
 
-        if not will_collab or second_name not in self.agents:
-            return {
-                "collaborated": False,
-                "step1_agent": first_agent.name, "step1_reply": first_reply,
-                "step2_agent": None, "step2_reply": None,
-            }
+def collaboration_node(state: AgentState) -> AgentState:
+    if not state.get("collaborate") or not state.get("next_agent"):
+        return state
+    node_map = {"email": email_node, "research": research_node,
+                "calendar": calendar_node, "travel": travel_node}
+    second_name = state["next_agent"]
+    if second_name not in node_map:
+        return state
+    handoff = (
+        f"Context from {state['step1_agent']}:\n{state['step1_reply']}\n\n"
+        f"Original request: {state['user_input']}\n\nTake the appropriate action now."
+    )
+    temp   = {**state, "user_input": handoff}
+    result = node_map[second_name](temp)
+    return {**state, "step2_agent": result.get("step1_agent"),
+            "step2_reply": result.get("step1_reply"),
+            "agent_output": result.get("agent_output", "")}
 
-        second_agent = self.agents[second_name]
-        handoff_message = (
-            f"Context from {first_agent.name}:\n{first_reply}\n\n"
-            f"Original user request: {clean_message}\n\n"
-            f"Using the context above, take the appropriate action now."
-        )
-        second_reply = second_agent.chat(handoff_message)
 
-        return {
-            "collaborated": True,
-            "step1_agent": first_agent.name, "step1_reply": first_reply,
-            "step2_agent": second_agent.name, "step2_reply": second_reply,
-        }
+def route_to_agent(state) -> Literal["email","research","calendar","travel"]:
+    return state.get("current_agent", "research")
+
+def should_collaborate(state) -> Literal["collaborate","end"]:
+    return "collaborate" if state.get("collaborate") and state.get("next_agent") else "end"
+
+
+def build_graph():
+    g = StateGraph(AgentState)
+    for name, fn in [("router", router_node), ("email", email_node),
+                     ("research", research_node), ("calendar", calendar_node),
+                     ("travel", travel_node), ("collaboration", collaboration_node)]:
+        g.add_node(name, fn)
+    g.set_entry_point("router")
+    g.add_conditional_edges("router", route_to_agent,
+                            {"email":"email","research":"research",
+                             "calendar":"calendar","travel":"travel"})
+    for agent in ["email","research","calendar","travel"]:
+        g.add_conditional_edges(agent, should_collaborate,
+                                {"collaborate":"collaboration","end":END})
+    g.add_edge("collaboration", END)
+    return g.compile()
+
+
+_graph = None
+
+def get_graph():
+    global _graph
+    if _graph is None:
+        _graph = build_graph()
+        logger.info("LangGraph compiled")
+    return _graph
+
+
+async def run_graph(user_input: str, session_id: str = "default") -> AgentState:
+    graph = get_graph()
+    initial: AgentState = {
+        "messages": [HumanMessage(content=user_input)],
+        "current_agent": "research", "user_input": user_input,
+        "agent_output": "", "collaborate": False, "next_agent": None,
+        "step1_agent": None, "step1_reply": None,
+        "step2_agent": None, "step2_reply": None,
+        "routing_reason": "", "error": None,
+    }
+    config = {"configurable": {"thread_id": session_id}}
+    try:
+        return await graph.ainvoke(initial, config=config)
+    except Exception as e:
+        logger.error(f"Graph error: {e}")
+        initial["agent_output"] = f"⚠️ System error: {str(e)}"
+        initial["error"]        = str(e)
+        return initial

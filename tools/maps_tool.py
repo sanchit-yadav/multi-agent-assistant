@@ -1,17 +1,16 @@
 import requests
+from core.logger import logger
 
 NOMINATIM = "https://nominatim.openstreetmap.org/search"
 OVERPASS  = "https://overpass-api.de/api/interpreter"
-HEADERS   = {"User-Agent": "MultiAgentAssistant/1.0 (resume-project)"}
+HEADERS   = {"User-Agent": "EnterpriseMultiAgent/2.0"}
 
 
 def search_place(query: str) -> dict:
     try:
         resp    = requests.get(
-            NOMINATIM,
-            params  = {"q": query, "format": "json", "limit": 1},
-            headers = HEADERS,
-            timeout = 10,
+            NOMINATIM, params={"q": query, "format": "json", "limit": 1},
+            headers=HEADERS, timeout=10
         )
         results = resp.json()
         if not results:
@@ -24,6 +23,7 @@ def search_place(query: str) -> dict:
             "map_url":   f"https://www.openstreetmap.org/#map=14/{p['lat']}/{p['lon']}",
         }
     except Exception as e:
+        logger.error(f"search_place failed: {e}")
         return {"error": str(e)}
 
 
@@ -40,5 +40,6 @@ def get_nearby_places(lat: str, lon: str, category: str = "tourism") -> list:
             for e in elements
             if e.get("tags", {}).get("name")
         ]
-    except Exception:
+    except Exception as e:
+        logger.error(f"get_nearby_places failed: {e}")
         return []

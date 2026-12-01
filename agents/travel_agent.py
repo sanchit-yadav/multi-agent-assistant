@@ -1,106 +1,62 @@
+from typing import Generator, Optional
+from agents.base_agent import BaseAgent
+from core.pydantic_schemas import TravelSearchPlace, TravelNearby
 import json
-from typing import Generator
-from core.fallback import call_with_fallback, call_stream_with_fallback
-from core.memory import log_action, log_error
-from tools.maps_tool import search_place, get_nearby_places
 
-SYSTEM_PROMPT = """You are a Travel Planning Agent with access to real map data via OpenStreetMap.
+SYSTEM_PROMPT = """You are a Travel Agent with OpenStreetMap access.
+SEARCH: {"action":"search_place","query":"place name, country"}
+NEARBY: {"action":"nearby","lat":"lat","lon":"lon","category":"tourism"}
+For advice reply as text. Ask about budget/duration if missing."""
 
-You have two location tools:
+class TravelAgent(BaseAgent):
+    SYSTEM_PROMPT = SYSTEM_PROMPT
+    name = "Travel Agent"
 
-1. To look up a place, reply ONLY with this JSON (no other text):
-{"action": "search_place", "query": "place name, country"}
-
-2. To find nearby attractions, reply ONLY with this JSON (no other text):
-{"action": "nearby", "lat": "latitude", "lon": "longitude", "category": "tourism"}
-
-3. For itinerary planning, travel tips, packing lists, or general advice, reply normally as plain text.
-
-Workflow: Search destination → get coordinates → find nearby → build itinerary.
-Always ask about budget, trip duration, travel dates, group size if not mentioned."""
-
-
-class TravelAgent:
-    def __init__(self):
-        self.name     = "Travel Agent"
-        self.provider = "Groq → Gemini fallback"
-        self.history  = []
-
-    def _handle_map_action(self, reply: str) -> str | None:
-        try:
-            data   = json.loads(reply)
-            action = data.get("action")
-
-            if action == "search_place":
-                try:
-                    place = search_place(data["query"])
-                    log_action("travel", "search_place", data["query"], "success")
-                    if "error" in place:
-                        return f"Location lookup failed: {place['error']}"
-                    return f"Map data for '{data['query']}':\n{json.dumps(place, indent=2)}"
-                except Exception as e:
-                    log_action("travel", "search_place", str(e), "error")
-                    log_error("travel", "openstreetmap", str(e))
-                    return f"Could not look up location '{data.get('query')}': {str(e)}"
-
-            elif action == "nearby":
-                try:
-                    places = get_nearby_places(
-                        data["lat"], data["lon"], data.get("category", "tourism")
-                    )
-                    log_action("travel", "nearby_places",
-                               f"lat={data['lat']}, lon={data['lon']}", "success")
-                    if places:
-                        text = "\n".join([f"- {p['name']} ({p['type']})" for p in places])
-                    else:
-                        text = "No nearby attractions found in the OpenStreetMap database."
-                    return f"Nearby places:\n{text}"
-                except Exception as e:
-                    log_action("travel", "nearby_places", str(e), "error")
-                    log_error("travel", "openstreetmap", str(e))
-                    return f"Could not fetch nearby places: {str(e)}"
-
-        except (json.JSONDecodeError, KeyError):
-            pass
+    def _run_map_tool(self, reply: str) -> Optional[str]:
+        m, _ = self._parse_and_validate(reply, TravelSearchPlace)
+        if m:
+            try:
+                from tools.maps_tool import search_place
+                place = search_place(m.query)
+                self._log_action("search_place", m.query)
+                return f"Map data:\n{json.dumps(place, indent=2)}"
+            except Exception as e:
+                return f"Map lookup failed: {e}"
+        m, _ = self._parse_and_validate(reply, TravelNearby)
+        if m:
+            try:
+                from tools.maps_tool import get_nearby_places
+                places = get_nearby_places(m.lat, m.lon, m.category)
+                self._log_action("nearby_places", f"{m.lat},{m.lon}")
+                return "Nearby:\n" + "\n".join([f"- {p['name']}" for p in places]) if places else "No nearby places found."
+            except Exception as e:
+                return f"Nearby search failed: {e}"
         return None
 
     def chat(self, user_message: str) -> str:
         self.history.append({"role": "user", "content": user_message})
-        reply, _ = call_with_fallback("travel", self.history, SYSTEM_PROMPT, temperature=0.5)
-
-        tool_result = self._handle_map_action(reply)
+        peek, _ = self._call_llm(self._build_messages(), max_tokens=60)
+        tool_result = self._run_map_tool(peek)
         if tool_result:
-            self.history.append({"role": "assistant", "content": reply})
-            self.history.append({"role": "user",      "content": tool_result})
-            reply, _ = call_with_fallback("travel", self.history, SYSTEM_PROMPT, temperature=0.5)
-
+            self.history.append({"role": "assistant", "content": peek})
+            self.history.append({"role": "user", "content": tool_result})
+        reply, _ = self._call_llm(self._build_messages())
         self.history.append({"role": "assistant", "content": reply})
         return reply
 
-    def chat_stream(self, user_message: str) -> Generator[str, None, None]:
+    def chat_stream(self, user_message: str) -> Generator:
         self.history.append({"role": "user", "content": user_message})
-
-        peek, _ = call_with_fallback(
-            "travel", self.history, SYSTEM_PROMPT, temperature=0.5, max_tokens=60
-        )
-        tool_result = self._handle_map_action(peek)
-
+        peek, _ = self._call_llm(self._build_messages(), max_tokens=60)
+        tool_result = self._run_map_tool(peek)
         if tool_result:
-            yield "🗺️ *Looking up location data...*\n\n"
+            yield "Looking up location...\n\n"
             self.history.append({"role": "assistant", "content": peek})
-            self.history.append({"role": "user",      "content": tool_result})
+            self.history.append({"role": "user", "content": tool_result})
+        full_reply = ""
+        for token in self._stream_llm(self._build_messages()):
+            full_reply += token
+            yield token
+        self.history.append({"role": "assistant", "content": full_reply})
 
-            full_reply = ""
-            for token in call_stream_with_fallback("travel", self.history, SYSTEM_PROMPT, temperature=0.5):
-                full_reply += token
-                yield token
-            self.history.append({"role": "assistant", "content": full_reply})
-        else:
-            full_reply = ""
-            for token in call_stream_with_fallback("travel", self.history, SYSTEM_PROMPT, temperature=0.5):
-                full_reply += token
-                yield token
-            self.history.append({"role": "assistant", "content": full_reply})
-
-    def reset(self):
-        self.history = []
+    def _handle_action(self, reply: str) -> Optional[str]:
+        return None

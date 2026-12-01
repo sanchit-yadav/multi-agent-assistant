@@ -1,11 +1,18 @@
 import base64
 from email.mime.text import MIMEText
 from googleapiclient.discovery import build
-from auth.google_auth import get_google_credentials
+from core.logger import logger
+
+
+def _get_creds():
+    import os, sys
+    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    from auth.google_auth import get_google_credentials
+    return get_google_credentials()
 
 
 def _service():
-    return build("gmail", "v1", credentials=get_google_credentials())
+    return build("gmail", "v1", credentials=_get_creds())
 
 
 def send_email(to: str, subject: str, body: str) -> str:
@@ -14,6 +21,7 @@ def send_email(to: str, subject: str, body: str) -> str:
     message["subject"] = subject
     raw = base64.urlsafe_b64encode(message.as_bytes()).decode()
     _service().users().messages().send(userId="me", body={"raw": raw}).execute()
+    logger.info(f"Email sent to {to}")
     return f"Email successfully sent to {to} with subject '{subject}'."
 
 

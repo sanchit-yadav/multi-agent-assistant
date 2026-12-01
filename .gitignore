@@ -1,8 +1,12 @@
 .env
+.env.*
+!.env.example
 auth/token.json
 auth/credentials.json
-memory.db
+*.db
+logs/
 __pycache__/
 *.pyc
+.pytest_cache/
 .venv/
 venv/
