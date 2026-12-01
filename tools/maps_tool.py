@@ -1,4 +1,5 @@
 import requests
+
 from core.logger import logger
 
 NOMINATIM = "https://nominatim.openstreetmap.org/search"

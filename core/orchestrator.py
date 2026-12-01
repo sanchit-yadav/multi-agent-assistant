@@ -1,33 +1,47 @@
-import json, operator
-from typing import TypedDict, Annotated, Literal, Optional, Any
+import asyncio
+import json
+import operator
+import time
+from collections.abc import AsyncGenerator
+from typing import Annotated, Literal, TypedDict
 
-from langgraph.graph import StateGraph, END
+from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_groq import ChatGroq
-from langchain_core.messages import HumanMessage, SystemMessage, AIMessage
+from langgraph.graph import END, StateGraph
 
 from core.config import settings
 from core.logger import logger
 from core.pydantic_schemas import RoutingDecision
+from db.postgres import AsyncSessionLocal, load_recent_messages
+from db.qdrant_client import search_memory
+from db.redis_client import load_hot_memory, save_hot_memory
 
 
 class AgentState(TypedDict):
-    messages:       Annotated[list, operator.add]
-    current_agent:  str
-    user_input:     str
-    agent_output:   str
-    collaborate:    bool
-    next_agent:     Optional[str]
-    step1_agent:    Optional[str]
-    step1_reply:    Optional[str]
-    step2_agent:    Optional[str]
-    step2_reply:    Optional[str]
-    routing_reason: str
-    error:          Optional[str]
+    messages:        Annotated[list, operator.add]
+    session_id:      str
+    agent_mode:      str
+    current_agent:   str
+    user_input:      str
+    agent_output:    str
+    collaborate:     bool
+    next_agent:      str | None
+    step1_agent:     str | None
+    step1_reply:     str | None
+    step2_agent:     str | None
+    step2_reply:     str | None
+    routing_reason:  str
+    provider:        str
+    actions:         list[dict]
+    errors:          list[dict]
+    error:           str | None
 
 
 _router_llm = ChatGroq(
-    api_key=settings.groq_api_key, model=settings.groq_model,
-    temperature=0.1, max_tokens=120,
+    api_key=settings.groq_api_key,
+    model=settings.groq_model,
+    temperature=0.1,
+    max_tokens=150,
 )
 
 ROUTE_PROMPT = """You are an intent classifier for a multi-agent assistant.
@@ -38,93 +52,224 @@ If message needs TWO agents, set collaborate=true and next_agent to the second a
 Agents: "email" | "research" | "calendar" | "travel"
 """
 
+COLLABORATE_PROMPT = """You are an intent classifier for a multi-agent assistant in COLLABORATE mode.
+Analyze if the request can benefit from a two-agent pipeline (e.g. research -> calendar, travel -> email, research -> email).
+Reply ONLY with valid JSON:
+{"agent": "<first_agent>", "reason": "<one sentence>", "collaborate": true, "next_agent": "<second_agent>"}
+If only one agent is truly applicable, set collaborate=false and next_agent=null.
+Agents: "email" | "research" | "calendar" | "travel"
+"""
+
+MANUAL_MODES = {"email", "research", "calendar", "travel"}
+
+
+def _get_agent_registry() -> dict:
+    from agents.calendar_agent import CalendarAgent
+    from agents.email_agent import EmailAgent
+    from agents.research_agent import ResearchAgent
+    from agents.travel_agent import TravelAgent
+
+    return {
+        "email": (EmailAgent, "Email Agent"),
+        "research": (ResearchAgent, "Research Agent"),
+        "calendar": (CalendarAgent, "Calendar Agent"),
+        "travel": (TravelAgent, "Travel Agent"),
+    }
+
 
 def router_node(state: AgentState) -> AgentState:
+    mode = state.get("agent_mode", "auto")
+    if mode in MANUAL_MODES:
+        logger.info(f"Manual mode selected: {mode}")
+        return {
+            **state,
+            "current_agent": mode,
+            "routing_reason": f"Manual mode: {mode}",
+            "collaborate": False,
+            "next_agent": None,
+        }
+
+    prompt = COLLABORATE_PROMPT if mode == "collaborate" else ROUTE_PROMPT
     try:
         response = _router_llm.invoke([
-            SystemMessage(content=ROUTE_PROMPT),
+            SystemMessage(content=prompt),
             HumanMessage(content=state["user_input"]),
         ])
-        raw  = response.content.strip().replace("```json","").replace("```","").strip()
+        raw = response.content.strip().replace("```json", "").replace("```", "").strip()
         data = json.loads(raw)
-        d    = RoutingDecision(**data)
-        logger.info(f"Routed to {d.agent} — {d.reason}")
-        return {**state, "current_agent": d.agent, "routing_reason": d.reason,
-                "collaborate": d.collaborate, "next_agent": d.next_agent}
+        d = RoutingDecision(**data)
+        collaborate = d.collaborate and bool(d.next_agent) and d.next_agent != d.agent
+        next_agent = d.next_agent if collaborate else None
+        logger.info(f"Routed to {d.agent} (collaborate={collaborate}, next={next_agent}) — {d.reason}")
+        return {
+            **state,
+            "current_agent": d.agent,
+            "routing_reason": d.reason,
+            "collaborate": collaborate,
+            "next_agent": next_agent,
+        }
     except Exception as e:
         logger.warning(f"Routing failed: {e}")
-        return {**state, "current_agent": "research",
-                "routing_reason": "Routing error — defaulting to research",
-                "collaborate": False, "next_agent": None, "error": str(e)}
+        errors = list(state.get("errors", []))
+        errors.append({
+            "agent": "orchestrator",
+            "provider": "groq",
+            "error": str(e),
+            "fallback": "research-default",
+            "resolved": True,
+        })
+        return {
+            **state,
+            "current_agent": "research",
+            "routing_reason": "Routing error — defaulting to research",
+            "collaborate": False,
+            "next_agent": None,
+            "errors": errors,
+            "error": str(e),
+        }
 
 
-def _run_agent(agent_class, state: AgentState, label: str) -> AgentState:
+async def _load_agent_context(session_id: str, agent_key: str, query: str) -> tuple[list[dict], str]:
+    history = await load_hot_memory(session_id, agent_key)
+    if not history:
+        try:
+            async with AsyncSessionLocal() as db:
+                history = await load_recent_messages(db, session_id, agent_key)
+        except Exception as e:
+            logger.warning(f"DB history fallback failed: {e}")
+            history = []
+
+    memories = await search_memory(agent_key, query, limit=3)
+    semantic_context = "\n".join(f"- {m}" for m in memories) if memories else ""
+    return history, semantic_context
+
+
+def _collect_agent_telemetry(agent, prompt: str, state: AgentState) -> tuple[list[dict], list[dict]]:
+    actions = list(state.get("actions", []))
+    if agent.actions:
+        actions.extend(agent.actions)
+    else:
+        actions.append({
+            "agent": agent.agent_key,
+            "action": "respond",
+            "detail": prompt[:120],
+            "status": "success",
+        })
+
+    errors = list(state.get("errors", []))
+    if agent.errors:
+        errors.extend(agent.errors)
+    return actions, errors
+
+
+async def _run_agent(
+    agent_class, state: AgentState, label: str, prompt_override: str | None = None, is_step2: bool = False
+) -> AgentState:
     agent = agent_class()
-    reply = agent.chat(state["user_input"])
-    return {**state, "agent_output": reply, "step1_agent": label, "step1_reply": reply}
+    session_id = state.get("session_id", "default")
+    prompt = prompt_override if prompt_override is not None else state["user_input"]
+
+    history, semantic_context = await _load_agent_context(session_id, agent.agent_key, prompt)
+    agent.history = history
+
+    reply = await asyncio.to_thread(agent.chat, prompt, semantic_context)
+    await save_hot_memory(session_id, agent.agent_key, agent.history)
+
+    actions, errors = _collect_agent_telemetry(agent, prompt, state)
+
+    if is_step2:
+        return {
+            **state,
+            "agent_output": reply,
+            "step2_agent": label,
+            "step2_reply": reply,
+            "provider": agent.last_provider,
+            "actions": actions,
+            "errors": errors,
+        }
+
+    return {
+        **state,
+        "agent_output": reply,
+        "step1_agent": label,
+        "step1_reply": reply,
+        "provider": agent.last_provider,
+        "actions": actions,
+        "errors": errors,
+    }
 
 
-def email_node(state):
+async def email_node(state: AgentState) -> AgentState:
     from agents.email_agent import EmailAgent
-    return _run_agent(EmailAgent, state, "Email Agent")
+    return await _run_agent(EmailAgent, state, "Email Agent")
 
-def research_node(state):
+
+async def research_node(state: AgentState) -> AgentState:
     from agents.research_agent import ResearchAgent
-    return _run_agent(ResearchAgent, state, "Research Agent")
+    return await _run_agent(ResearchAgent, state, "Research Agent")
 
-def calendar_node(state):
+
+async def calendar_node(state: AgentState) -> AgentState:
     from agents.calendar_agent import CalendarAgent
-    return _run_agent(CalendarAgent, state, "Calendar Agent")
+    return await _run_agent(CalendarAgent, state, "Calendar Agent")
 
-def travel_node(state):
+
+async def travel_node(state: AgentState) -> AgentState:
     from agents.travel_agent import TravelAgent
-    return _run_agent(TravelAgent, state, "Travel Agent")
+    return await _run_agent(TravelAgent, state, "Travel Agent")
 
 
-def collaboration_node(state: AgentState) -> AgentState:
+async def collaboration_node(state: AgentState) -> AgentState:
     if not state.get("collaborate") or not state.get("next_agent"):
         return state
-    node_map = {"email": email_node, "research": research_node,
-                "calendar": calendar_node, "travel": travel_node}
+
+    agent_map = _get_agent_registry()
     second_name = state["next_agent"]
-    if second_name not in node_map:
+    if second_name not in agent_map:
         return state
+
     handoff = (
         f"Context from {state['step1_agent']}:\n{state['step1_reply']}\n\n"
         f"Original request: {state['user_input']}\n\nTake the appropriate action now."
     )
-    temp   = {**state, "user_input": handoff}
-    result = node_map[second_name](temp)
-    return {**state, "step2_agent": result.get("step1_agent"),
-            "step2_reply": result.get("step1_reply"),
-            "agent_output": result.get("agent_output", "")}
+    agent_cls, label = agent_map[second_name]
+    return await _run_agent(agent_cls, state, label, prompt_override=handoff, is_step2=True)
 
 
-def route_to_agent(state) -> Literal["email","research","calendar","travel"]:
-    return state.get("current_agent", "research")
+def route_to_agent(state: AgentState) -> Literal["email", "research", "calendar", "travel"]:
+    agent = state.get("current_agent", "research")
+    return agent if agent in MANUAL_MODES else "research"
 
-def should_collaborate(state) -> Literal["collaborate","end"]:
+
+def should_collaborate(state: AgentState) -> Literal["collaborate", "end"]:
     return "collaborate" if state.get("collaborate") and state.get("next_agent") else "end"
 
 
 def build_graph():
     g = StateGraph(AgentState)
-    for name, fn in [("router", router_node), ("email", email_node),
-                     ("research", research_node), ("calendar", calendar_node),
-                     ("travel", travel_node), ("collaboration", collaboration_node)]:
+    for name, fn in [
+        ("router", router_node),
+        ("email", email_node),
+        ("research", research_node),
+        ("calendar", calendar_node),
+        ("travel", travel_node),
+        ("collaboration", collaboration_node),
+    ]:
         g.add_node(name, fn)
     g.set_entry_point("router")
-    g.add_conditional_edges("router", route_to_agent,
-                            {"email":"email","research":"research",
-                             "calendar":"calendar","travel":"travel"})
-    for agent in ["email","research","calendar","travel"]:
-        g.add_conditional_edges(agent, should_collaborate,
-                                {"collaborate":"collaboration","end":END})
+    g.add_conditional_edges(
+        "router",
+        route_to_agent,
+        {"email": "email", "research": "research", "calendar": "calendar", "travel": "travel"},
+    )
+    for agent in ["email", "research", "calendar", "travel"]:
+        g.add_conditional_edges(agent, should_collaborate, {"collaborate": "collaboration", "end": END})
     g.add_edge("collaboration", END)
     return g.compile()
 
 
 _graph = None
+
 
 def get_graph():
     global _graph
@@ -134,21 +279,154 @@ def get_graph():
     return _graph
 
 
-async def run_graph(user_input: str, session_id: str = "default") -> AgentState:
-    graph = get_graph()
-    initial: AgentState = {
+def _initial_state(user_input: str, session_id: str, agent_mode: str) -> AgentState:
+    return {
         "messages": [HumanMessage(content=user_input)],
-        "current_agent": "research", "user_input": user_input,
-        "agent_output": "", "collaborate": False, "next_agent": None,
-        "step1_agent": None, "step1_reply": None,
-        "step2_agent": None, "step2_reply": None,
-        "routing_reason": "", "error": None,
+        "session_id": session_id,
+        "agent_mode": agent_mode,
+        "current_agent": "research",
+        "user_input": user_input,
+        "agent_output": "",
+        "collaborate": False,
+        "next_agent": None,
+        "step1_agent": None,
+        "step1_reply": None,
+        "step2_agent": None,
+        "step2_reply": None,
+        "routing_reason": "",
+        "provider": "groq",
+        "actions": [],
+        "errors": [],
+        "error": None,
     }
+
+
+async def run_graph(user_input: str, session_id: str = "default", agent_mode: str = "auto") -> AgentState:
+    graph = get_graph()
+    initial = _initial_state(user_input, session_id, agent_mode)
     config = {"configurable": {"thread_id": session_id}}
     try:
         return await graph.ainvoke(initial, config=config)
     except Exception as e:
         logger.error(f"Graph error: {e}")
         initial["agent_output"] = f"⚠️ System error: {str(e)}"
-        initial["error"]        = str(e)
+        initial["error"] = str(e)
         return initial
+
+
+async def _stream_single_agent(
+    agent_class, state: AgentState, label: str, step_num: int, prompt_override: str | None = None
+) -> AsyncGenerator[dict]:
+    agent = agent_class()
+    session_id = state.get("session_id", "default")
+    prompt = prompt_override if prompt_override is not None else state["user_input"]
+
+    history, semantic_context = await _load_agent_context(session_id, agent.agent_key, prompt)
+    agent.history = history
+
+    yield {"type": "step_start", "step": step_num, "agent": agent.agent_key, "agent_name": label}
+
+    queue: asyncio.Queue = asyncio.Queue()
+    loop = asyncio.get_running_loop()
+
+    def _worker():
+        try:
+            for token in agent.chat_stream(prompt, semantic_context):
+                if token:
+                    loop.call_soon_threadsafe(queue.put_nowait, ("token", token))
+        except Exception as exc:
+            loop.call_soon_threadsafe(queue.put_nowait, ("error", str(exc)))
+        finally:
+            loop.call_soon_threadsafe(queue.put_nowait, ("done", None))
+
+    worker_task = asyncio.create_task(asyncio.to_thread(_worker))
+    chunks: list[str] = []
+
+    while True:
+        kind, payload = await queue.get()
+        if kind == "token":
+            chunks.append(payload)
+            yield {"type": "token", "step": step_num, "token": payload}
+        elif kind == "error":
+            logger.error(f"Stream error in {label}: {payload}")
+            chunks.append(f"\n\n⚠️ Error: {payload}")
+            yield {"type": "token", "step": step_num, "token": f"\n\n⚠️ Error: {payload}"}
+        elif kind == "done":
+            break
+
+    await worker_task
+    full_reply = "".join(chunks)
+    await save_hot_memory(session_id, agent.agent_key, agent.history)
+
+    actions, errors = _collect_agent_telemetry(agent, prompt, state)
+    is_step2 = step_num == 2
+    next_state = {
+        **state,
+        "agent_output": full_reply,
+        "provider": agent.last_provider,
+        "actions": actions,
+        "errors": errors,
+    }
+    if is_step2:
+        next_state["step2_agent"] = label
+        next_state["step2_reply"] = full_reply
+    else:
+        next_state["step1_agent"] = label
+        next_state["step1_reply"] = full_reply
+
+    yield {"type": "step_end", "step": step_num, "agent": agent.agent_key, "reply": full_reply, "state": next_state}
+
+
+async def stream_graph(
+    user_input: str, session_id: str = "default", agent_mode: str = "auto"
+) -> AsyncGenerator[dict]:
+    start = time.perf_counter()
+    initial = _initial_state(user_input, session_id, agent_mode)
+    state = await asyncio.to_thread(router_node, initial)
+
+    agent_map = _get_agent_registry()
+    primary_key = state.get("current_agent", "research")
+    if primary_key not in agent_map:
+        primary_key = "research"
+    primary_cls, primary_label = agent_map[primary_key]
+
+    collaborate = bool(state.get("collaborate") and state.get("next_agent") in agent_map)
+    next_key = state.get("next_agent") if collaborate else None
+    next_label = agent_map[next_key][1] if next_key else None
+
+    yield {
+        "type": "route",
+        "agent": primary_key,
+        "agent_name": primary_label,
+        "collaborate": collaborate,
+        "next_agent": next_key,
+        "next_agent_name": next_label,
+        "reason": state.get("routing_reason", ""),
+    }
+
+    async for ev in _stream_single_agent(primary_cls, state, primary_label, step_num=1):
+        if ev["type"] == "step_end":
+            state = ev.pop("state")
+        yield ev
+
+    if collaborate and next_key:
+        second_cls, second_label = agent_map[next_key]
+        handoff = (
+            f"Context from {state['step1_agent']}:\n{state['step1_reply']}\n\n"
+            f"Original request: {state['user_input']}\n\nTake the appropriate action now."
+        )
+        async for ev in _stream_single_agent(second_cls, state, second_label, step_num=2, prompt_override=handoff):
+            if ev["type"] == "step_end":
+                state = ev.pop("state")
+            yield ev
+
+    yield {
+        "type": "done",
+        "provider": state.get("provider", "groq"),
+        "latency_ms": int((time.perf_counter() - start) * 1000),
+        "collaborated": bool(state.get("step2_agent")),
+        "agent_name": state.get("step1_agent") or primary_label,
+        "step1_agent": state.get("step1_agent"),
+        "step2_agent": state.get("step2_agent"),
+        "state": state,
+    }

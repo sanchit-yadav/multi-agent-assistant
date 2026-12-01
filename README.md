@@ -1,15 +1,17 @@
 # 🤖 Multi-Agent Personal Assistant
 
-> An AI-powered personal assistant that orchestrates 4 specialized agents — Email, Research, Calendar, and Travel — with multi-provider LLM fallback, real Google APIs, live web search, agent collaboration, input guardrails, and persistent memory.
+> An enterprise-ready multi-agent AI assistant built with **LangGraph**, **FastAPI**, and **Streamlit** that orchestrates 4 specialized agents — **Email**, **Research**, **Calendar**, and **Travel** — with dual-provider LLM failover (Groq $\rightarrow$ Gemini), real-time SSE token streaming, multi-tier memory (Redis, PostgreSQL/SQLite, Qdrant), defense-in-depth guardrails, and GitHub Actions CI.
 
-![Python](https://img.shields.io/badge/Python-3.10+-blue?logo=python)
+[![CI Suite](https://github.com/sanchit-yadav/multi-agent-assistant/actions/workflows/ci.yml/badge.svg)](https://github.com/sanchit-yadav/multi-agent-assistant/actions/workflows/ci.yml)
+![Python](https://img.shields.io/badge/Python-3.13+-blue?logo=python)
+![FastAPI](https://img.shields.io/badge/API-FastAPI-009688?logo=fastapi)
 ![Streamlit](https://img.shields.io/badge/UI-Streamlit-FF4B4B?logo=streamlit)
+![LangGraph](https://img.shields.io/badge/Orchestration-LangGraph-1C3C3C)
 ![Groq](https://img.shields.io/badge/LLM-Groq%20Llama%203.3-orange)
 ![Gemini](https://img.shields.io/badge/LLM-Gemini%202.5%20Flash-blue?logo=google)
-![SQLite](https://img.shields.io/badge/Memory-SQLite-lightgrey?logo=sqlite)
-![Tests](https://img.shields.io/badge/Tests-pytest-0A9EDC?logo=pytest)
 ![License](https://img.shields.io/badge/License-MIT-green)
 
+---
 
 ## 🚀 Live Demo
 [Click here to view the deployed project](https://multi-agent-assistant-oxdrukcj9xtapruvcettv5.streamlit.app/)
@@ -27,269 +29,217 @@
 ### Logs Dashboard
 ![Dashboard demo](Demo/demo-dashboard.gif)
 
-
-**⚠️ Demo deployment notice:** The public Streamlit Cloud link does **not** use the developer's personal Gmail/Calendar credentials. Email and Calendar agents draft content correctly, but real send/create actions require your own API keys and Google OAuth setup — see [Quick Start](#-quick-start) below.
+> **⚠️ Demo deployment notice:** Public hosted demos use `DEMO_MODE=true` and do **not** connect to the developer's personal Gmail/Calendar accounts. Email and Calendar agents simulate actions safely until you configure your own API keys and Google OAuth credentials — see [Quick Start](#-quick-start).
 
 ---
 
 ## 🏗️ Architecture
 
-
 ```
-User Input
-    │
-    ▼
-┌───────────────────────────────────┐
-│  Guardrails (core/guardrails.py)  │  ← blocks empty/oversized/injection input
-└──────┬────────────────────────────┘
-       ▼
-┌───────────────────────────────────┐
-│  Rate Limiter (core/rate_limiter) │  ← 15 msgs/session, 5 msgs/min per browser
-└──────┬────────────────────────────┘
-       ▼
-┌───────────────────────────────────┐
-│   Orchestrator (Groq Llama 3.3)   │  ← classifies intent, detects collaboration
-│   routes to 1 or 2 agents         │
-└──────┬──────┬──────┬──────┬───────┘
-       │      │      │      │
-       ▼      ▼      ▼      ▼
-  📧 Email  🔍 Research  📅 Calendar  ✈️ Travel
-  Agent     Agent        Agent        Agent
-  (Groq)   (Gemini)     (Groq)       (Groq)
-     │          │            │            │
-     ▼          ▼            ▼            ▼
-  Gmail     Tavily       Google       OpenStreet
-  API       Search       Calendar     Map API
-                         API
-       │      │      │      │
-       └──────┴──────┴──────┘
-                   │
-                   ▼
-          SQLite Memory (per-agent)
-          + Action Logs + Error Logs
+Streamlit UI (app.py)
+        │  SSE (POST /chat/stream) & REST (/health, /logs/*, /memory/*)
+        ▼
+FastAPI Backend (api/main.py)
+  ├── Guardrails (core/guardrails.py)        ← blocks empty, >4000 char, spam & prompt injection
+  ├── Rate Limiter (db/redis_client.py)      ← sliding-window cap (50 req/hr/session, in-memory fallback)
+  └── LangGraph Orchestrator (core/orchestrator.py)
+        ├── Auto / Collaborate Router (Groq Llama 3.3) or Manual Agent Bypass
+        ├── 📧 EmailAgent     → Gmail API (OAuth2) + EmailSendAction / EmailReadAction
+        ├── 🔍 ResearchAgent  → Tavily Search (DuckDuckGo fallback)
+        ├── 📅 CalendarAgent  → Google Calendar API (OAuth2) + CalendarCreateAction / CalendarListAction
+        └── ✈️ TravelAgent    → OpenStreetMap Nominatim + Overpass API
+              │
+              ├── LLM Failover (agents/base_agent.py): Groq Llama 3.3 70B → Gemini 2.5 Flash
+              ├── Hot Memory:   Redis (1h TTL, graceful in-memory fallback)
+              ├── Persistence:  PostgreSQL / SQLite via SQLAlchemy Async (ConversationHistory, ActionLog, ErrorLog)
+              ├── Vector RAG:   Qdrant + Gemini text-embedding-004 (semantic cross-session recall)
+              └── Telemetry:    Loguru + LangSmith + Langfuse
 ```
 
-### Provider Fallback (every agent)
+### Dual-Tier LLM Failover
 ```
-Groq fails → auto-switch to Gemini → log error to SQLite → continue seamlessly
+Groq Llama 3.3 fails (sync or mid-stream)
+   → auto-switches to Gemini 2.5 Flash
+   → records ErrorLog (resolved=true) to DB
+   → streams/returns response without interrupting the user
 ```
 
-### Agent Collaboration (new)
+### Agent-to-Agent Collaboration
 ```
-"Research best time to visit Japan and add a calendar reminder"
-   → Research Agent answers (Step 1)
-   → hands its output as context to Calendar Agent
-   → Calendar Agent acts on it (Step 2)
-   → both steps shown in the UI
+"Research the best season to visit Japan and create a calendar reminder"
+   → Step 1: ResearchAgent searches live web & streams findings
+   → Handoff: Step 1 output passed as context to CalendarAgent
+   → Step 2: CalendarAgent schedules/simulates the reminder
+   → Both steps stream live and render separately in the UI
 ```
 
 ---
 
 ## ✨ Features
 
-- **4 Specialized Agents** — each with its own system prompt, LLM provider, and memory
-- **Auto-routing** — Groq Llama 3.3 classifies user intent and routes to the right agent
-- **Agent-to-agent collaboration** — a dedicated "Collaborate" mode where one agent's output feeds another (e.g. Research → Calendar)
-- **Real Gmail integration** — send emails and read inbox via Gmail API (OAuth2)
-- **Real Google Calendar integration** — create and list events via Calendar API (OAuth2)
-- **Live web search** — Research Agent uses Tavily for real-time search results
-- **Real map data** — Travel Agent uses OpenStreetMap for location lookup and nearby places
-- **Streaming responses** — token-by-token output like ChatGPT using Groq LPU
-- **Provider fallback** — if Groq fails, auto-switches to Gemini without interruption
-- **Input guardrails** — blocks empty/oversized messages, prompt-injection attempts, spam patterns, and validates emails/dates/times before they reach any real API
-- **Rate limiting** — per-session message caps protect free-tier API quota on public deployments
-- **Persistent memory** — SQLite stores conversation history per agent across sessions
-- **Logs dashboard** — real-time action logs, error logs, success rate, and charts
-- **22 unit tests** — pytest suite covering routing, memory, tools, and guardrails
+- **4 Specialized Agents** — `EmailAgent`, `ResearchAgent`, `CalendarAgent`, and `TravelAgent`, each built on `BaseAgent` with structured Pydantic v2 tool contracts.
+- **LangGraph Orchestration** — Supports `Auto-Route`, `Collaborate` (2-agent pipeline), and manual agent lock modes.
+- **Real-Time SSE Streaming** — `POST /chat/stream` streams tokens live from Groq/Gemini to Streamlit without blocking the FastAPI event loop; JSON tool actions are buffered once and executed safely without duplicate LLM calls.
+- **Automatic Provider & Tool Fallbacks** — Groq $\rightarrow$ Gemini failover on every agent (both sync and streaming), plus Tavily $\rightarrow$ DuckDuckGo failover for web search.
+- **Multi-Tier Memory Architecture** — Redis hot session cache (with automatic in-memory fallback when Redis is offline), PostgreSQL/SQLite relational persistence (`ConversationHistory`, `ActionLog`, `ErrorLog`), and Qdrant vector semantic memory.
+- **Defense-in-Depth Guardrails** — Input validation blocks empty, oversized, spam, and prompt-injection payloads; Pydantic validators enforce valid email addresses, `YYYY-MM-DD` dates, and `HH:MM` times before any external API call runs.
+- **Observability & Logs Dashboard** — Built-in Streamlit dashboard tracking API/PostgreSQL/Redis/Qdrant health, filterable action logs, and auto-resolved failover errors, alongside LangSmith, Langfuse, and Loguru support.
+- **CI & Automated Testing** — 60-item `pytest` suite (59 offline mocked + integration tests and 1 optional live-LLM routing eval) + Ruff linting via GitHub Actions.
 
 ---
 
 ## 🤖 Agent Overview
 
-| Agent | Provider | Tools | Capabilities |
-|-------|----------|-------|--------------|
-| 📧 Email | Groq Llama 3.3 → Gemini fallback | Gmail API | Draft, send, read inbox (email format validated) |
-| 🔍 Research | Gemini 2.5 Flash → Groq fallback | Tavily Search | Live web research, summaries, analysis |
-| 📅 Calendar | Groq Llama 3.3 → Gemini fallback | Google Calendar API | Create events, list schedule (date/time format validated) |
-| ✈️ Travel | Groq Llama 3.3 → Gemini fallback | OpenStreetMap | Itineraries, location lookup, nearby places |
-| 🧭 Orchestrator | Groq Llama 3.3 | — | Intent classification, single/collaborative routing |
+| Agent | Primary LLM & Fallback | Tools & APIs | Validation & Safety |
+|-------|------------------------|--------------|---------------------|
+| 📧 Email (`email`) | Groq Llama 3.3 $\rightarrow$ Gemini 2.5 Flash | Gmail API (`send`, `read`) | `EmailSendAction` (`EmailStr`), `DEMO_MODE` guard |
+| 🔍 Research (`research`) | Groq Llama 3.3 $\rightarrow$ Gemini 2.5 Flash | Tavily Search $\rightarrow$ DuckDuckGo | Source-cited prompt enrichment |
+| 📅 Calendar (`calendar`) | Groq Llama 3.3 $\rightarrow$ Gemini 2.5 Flash | Google Calendar API (`create`, `list`) | `CalendarCreateAction` (`YYYY-MM-DD`, `HH:MM`, 1–24h), `DEMO_MODE` guard |
+| ✈️ Travel (`travel`) | Groq Llama 3.3 $\rightarrow$ Gemini 2.5 Flash | OpenStreetMap Nominatim + Overpass | `TravelSearchPlace`, `TravelNearby` |
+| 🧭 Orchestrator | Groq Llama 3.3 | LangGraph `StateGraph` | `RoutingDecision` schema + research default fallback |
 
 ---
 
 ## 🛠️ Tech Stack
 
 | Layer | Technology |
-|-------|-----------|
-| Language | Python 3.10+ |
-| UI | Streamlit |
-| LLM (Orchestrator + 3 agents) | Groq — Llama 3.3 70B Versatile |
-| LLM (Research Agent) | Google Gemini 2.5 Flash |
-| LLM Fallback | Groq ↔ Gemini auto-switch on every agent |
-| Email | Gmail API (OAuth2) |
-| Calendar | Google Calendar API (OAuth2) |
-| Search | Tavily API |
-| Maps | OpenStreetMap Nominatim + Overpass API |
-| Memory | SQLite (conversation history + action logs + error logs) |
-| Testing | pytest + unittest.mock (22 tests, no live API calls) |
-| Safety | Custom guardrails module + session-based rate limiter |
+|-------|------------|
+| Language | Python 3.13+ |
+| Backend API | FastAPI + Uvicorn (SSE streaming + REST) |
+| Frontend UI | Streamlit |
+| Orchestration | LangGraph (`StateGraph`) + LangChain Core |
+| LLMs | Groq (`llama-3.3-70b-versatile`) & Google Gemini (`gemini-2.5-flash`) |
+| Databases | PostgreSQL (`asyncpg`) / SQLite (`aiosqlite`), Redis, Qdrant |
+| External APIs | Gmail API, Google Calendar API, Tavily, DuckDuckGo, OpenStreetMap |
+| Observability | Loguru, LangSmith, Langfuse |
+| Validation & Tooling | Pydantic v2, `uv`, Ruff, pytest + pytest-cov, Docker Compose, GitHub Actions |
 
 ---
 
 ## 🚀 Quick Start
 
-### 1. Clone the repo
+### 1. Clone the repository
 ```bash
-git clone https://github.com/sanchit-yadav/multi-agent-assistant
+git clone https://github.com/sanchit-yadav/multi-agent-assistant.git
 cd multi-agent-assistant
 ```
 
-### 2. Create virtual environment
+### 2. Install dependencies (using `uv` or `pip`)
 ```bash
-python -m venv venv
-source venv/bin/activate        # Mac/Linux
-venv\Scripts\activate           # Windows
-```
+# Recommended (with uv):
+uv sync
 
-### 3. Install dependencies
-```bash
+# Or with venv + pip:
+python -m venv .venv
+source .venv/bin/activate        # Mac/Linux
+.venv\Scripts\activate           # Windows
 pip install -r requirements.txt
 ```
 
-### 4. Set up API keys
+### 3. Configure environment variables
 ```bash
 cp .env.example .env
 ```
-Open `.env` and fill in:
+Fill in `.env`:
 ```env
-GROQ_API_KEY=your_key       # free at console.groq.com
-GEMINI_API_KEY=your_key     # free at aistudio.google.com
-TAVILY_API_KEY=your_key     # free at app.tavily.com
+GROQ_API_KEY=your_groq_api_key_here
+GEMINI_API_KEY=your_gemini_api_key_here
+TAVILY_API_KEY=your_tavily_api_key_here
+DEMO_MODE=true
 ```
+*(Optional: set `DATABASE_URL`, `REDIS_URL`, `QDRANT_URL`, `LANGSMITH_API_KEY`, or `LANGFUSE_*` if running full backing services.)*
 
-### 5. Set up Google OAuth (Gmail + Calendar)
+### 4. Set up Google OAuth (optional — only needed when `DEMO_MODE=false`)
+1. Go to [Google Cloud Console](https://console.cloud.google.com).
+2. Create a project and enable **Gmail API** and **Google Calendar API**.
+3. Create an **OAuth 2.0 Client ID** (Desktop App).
+4. Download the JSON, rename it to `credentials.json`, and place it in `auth/`.
+5. On first real email/calendar call, approve the browser OAuth prompt to generate `auth/token.json`.
 
-1. Go to [console.cloud.google.com](https://console.cloud.google.com)
-2. Create project → Enable **Gmail API** + **Google Calendar API**
-3. Credentials → Create **OAuth 2.0 Client ID** → Desktop App
-4. Download JSON → rename to `credentials.json` → place in `auth/` folder
-5. On first run, a browser tab opens for Google login — approve it once, never again
-
-### 6. Run
+### 5. Run locally (FastAPI + Streamlit)
 ```bash
+# Terminal 1 — FastAPI backend (uses local SQLite + in-memory cache fallback if Docker services aren't running)
+uvicorn api.main:app --host 127.0.0.1 --port 8000 --reload
+
+# Terminal 2 — Streamlit UI
 streamlit run app.py
 ```
+- **Streamlit UI**: [http://localhost:8501](http://localhost:8501)
+- **FastAPI Swagger Docs**: [http://127.0.0.1:8000/docs](http://127.0.0.1:8000/docs)
 
-Open [http://localhost:8501](http://localhost:8501)
-
-### 7. Run the test suite
+### 6. Or run the full 6-container stack with Docker Compose
 ```bash
-pytest tests/ -v
+docker compose up --build
 ```
-
+Starts `api` (`:8000`), `ui` (`:8501`), `postgres` (`:5432`), `redis` (`:6379`), `qdrant` (`:6333`), and `langfuse` (`:3000`).
 
 ---
 
-## 💬 Usage Examples
+## 🧪 Testing, Linting & Evals
 
-### Auto-Route Mode
-```
-"Plan a 5-day trip to Goa on a budget of ₹3000/day"     → Travel Agent
-"What are the latest developments in AI in 2025?"         → Research Agent
-"Schedule a team standup every Monday at 10am"            → Calendar Agent
-"Write a follow-up email to a client who hasn't replied"  → Email Agent
-```
+```bash
+# Run Ruff linter
+uv run ruff check .
 
-### Collaborate Mode
-```
-"Research the best time to visit Japan and add a calendar reminder"
-   → Research Agent finds the answer
-   → Calendar Agent creates a reminder using that answer
+# Run full offline unit + API + streaming + orchestrator test suite with coverage
+uv run pytest --cov=core --cov=agents --cov=tools --cov=db --cov=api --cov-report=term-missing
+
+# Optional: run live LLM routing benchmark against tests/evals_dataset.json (requires GROQ_API_KEY)
+RUN_LIVE_EVALS=1 uv run pytest tests/test_evals.py -v
 ```
 
-### Manual Mode
-Click an agent in the sidebar to lock it:
-```
-📧 Email     → Draft and send real emails via Gmail
-🔍 Research  → Get live web-searched answers with sources
-📅 Calendar  → Create and view real Google Calendar events
-✈️ Travel    → Build itineraries with real map data
-```
-
----
-
-## 🛡️ Safety & Reliability
-
-- **Guardrails** (`core/guardrails.py`) reject empty input, oversized input (>4000 chars), prompt-injection attempts, and spam patterns before anything reaches an LLM
-- **Email/date/time validation** runs before any real Gmail send or Calendar event creation — malformed LLM output is caught, not executed
-- **Rate limiting** (`core/rate_limiter.py`) caps each browser session to 15 messages total / 5 per minute, protecting shared-deployment API quota
-- **Provider fallback** (`core/fallback.py`) — every agent retries on Gemini if Groq fails, with the failure and resolution logged to SQLite
-
----
-
-## 📊 Logs Dashboard
-
-Built-in **Logs Dashboard** tab showing:
-- Total actions, success rate, error count, auto-resolved errors
-- Actions per agent (bar chart) and conversation length per agent
-- Full action log table with status highlighting
-- Error & fallback log — which provider failed and whether fallback resolved it
-
----
-
-## 🧪 Testing
-
-```
-tests/
-  test_orchestrator.py   → 6 tests: intent routing, malformed-JSON handling
-  test_memory.py         → 4 tests: SQLite save/load/clear/log roundtrips
-  test_tools.py          → 4 tests: maps tool, action-JSON schema validation
-  test_guardrails.py     → 8 tests: injection blocking, email/date validation
-```
-All LLM calls are mocked with `unittest.mock` — the suite runs in seconds with zero API usage.
+| Test File | Coverage |
+|-----------|----------|
+| `tests/test_api.py` | `/health`, Pydantic `422`, guardrail `400`, rate-limit `429`, `500` error logging, log filtering |
+| `tests/test_orchestrator.py` | LangGraph single-agent & collaborative handoff, self-collab prevention, graph error handling |
+| `tests/test_p1_wiring.py` | Manual mode bypass, Groq $\rightarrow$ Gemini error logging, Redis fallback, DB repository roundtrips |
+| `tests/test_p2_streaming.py` | Single-call text streaming, JSON action buffering, `stream_graph` SSE events, `/chat/stream` |
+| `tests/test_evals.py` | 20-query routing eval dataset schema/coverage + offline & optional live routing accuracy |
+| `tests/test_guardrails.py` | Prompt injection, spam, length, email/date/time validators, OpenStreetMap mock checks |
+| `tests/test_pydantic_schemas.py` | Strict schema validation for routing, email, calendar, travel, and chat contracts |
+| `tests/test_tools.py` | Tool action JSON contracts and OpenStreetMap error/success parsing |
 
 ---
 
 ## 📁 Project Structure
 
 ```
-multi_agent_assistant/
-  agents/
-    email_agent.py        ← Gmail API + Groq (validated email format)
-    research_agent.py     ← Tavily search + Gemini
-    calendar_agent.py     ← Google Calendar + Groq (validated date/time)
-    travel_agent.py       ← OpenStreetMap + Groq
-  core/
-    orchestrator.py       ← Groq routing + collaborate() for agent handoff
-    fallback.py            ← Groq → Gemini auto-fallback
-    guardrails.py          ← input validation, injection/spam blocking
-    rate_limiter.py        ← per-session message caps
-    memory.py              ← SQLite (history + action/error logs)
-    config.py               ← API clients (reads Streamlit secrets or .env)
-  tools/
-    gmail_tool.py          ← send/read Gmail
-    calendar_tool.py       ← create/list events
-    search_tool.py         ← Tavily web search
-    maps_tool.py            ← OpenStreetMap lookup
-  auth/
-    google_auth.py         ← OAuth2 flow
-  tests/
-    test_orchestrator.py
-    test_memory.py
-    test_tools.py
-    test_guardrails.py
-  app.py                   ← Streamlit UI (Chat + Collaborate + Dashboard)
-  pytest.ini
-  requirements.txt
-  .env.example
+Multi-Agent-Personal-Assistant/
+├── .github/workflows/ci.yml      # GitHub Actions CI (uv + ruff + pytest coverage)
+├── agents/
+│   ├── base_agent.py             # Dual LLM failover, single-call streaming, action/error telemetry
+│   ├── email_agent.py            # Gmail send/read + demo simulation
+│   ├── research_agent.py         # Live web search synthesis + citations
+│   ├── calendar_agent.py         # Google Calendar create/list + demo simulation
+│   └── travel_agent.py           # OpenStreetMap lookup + itinerary planning
+├── api/
+│   └── main.py                   # FastAPI endpoints (/health, /chat, /chat/stream, /logs/*, /memory/*)
+├── auth/
+│   └── google_auth.py            # OAuth2 token management (local file + Streamlit secrets)
+├── core/
+│   ├── config.py                 # Pydantic BaseSettings (.env config)
+│   ├── guardrails.py             # Injection, spam, length & format validators
+│   ├── logger.py                 # Loguru dev/prod logging
+│   ├── observability.py          # LangSmith & Langfuse tracing decorators
+│   ├── orchestrator.py           # LangGraph StateGraph + async SSE stream_graph
+│   ├── pydantic_schemas.py       # Strict Pydantic v2 API & tool action contracts
+│   └── rate_limiter.py           # Session rate-limiter utilities
+├── db/
+│   ├── postgres.py               # SQLAlchemy Async models & repositories
+│   ├── redis_client.py           # Redis hot memory & rate limit + in-memory fallback
+│   └── qdrant_client.py          # Qdrant vector store + Gemini embeddings
+├── tools/
+│   ├── gmail_tool.py             # Gmail API v1 client
+│   ├── calendar_tool.py          # Google Calendar API v3 client
+│   ├── search_tool.py            # Tavily search + DuckDuckGo fallback
+│   └── maps_tool.py              # OpenStreetMap Nominatim + Overpass client
+├── tests/                        # 60 automated unit, integration, streaming & eval tests
+├── app.py                        # Streamlit UI (Live SSE Chat + Logs Dashboard)
+├── Dockerfile                    # Python 3.13 slim container for FastAPI
+├── docker-compose.yml            # 6-service stack (api, ui, postgres, redis, qdrant, langfuse)
+├── pyproject.toml                # Project dependencies, dev tools & Ruff config
+└── requirements.txt              # Pip requirements
 ```
-
----
-
-## 🔮 Upcoming Features
-
-- [ ] RAG with ChromaDB for semantic memory search
-- [ ] CI/CD with GitHub Actions running pytest on every push
-- [ ] Expanded collaboration flows (3+ agent chains)
 
 ---
 
@@ -301,5 +251,5 @@ MIT License — free to use, modify, and share.
 
 ## 🙋 Author
 
-**Sanchit Yadav**
+**Sanchit Yadav**  
 [LinkedIn](https://www.linkedin.com/in/sanchit-yadav-26a849341/) • [GitHub](https://github.com/sanchit-yadav)

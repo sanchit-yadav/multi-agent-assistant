@@ -1,5 +1,7 @@
 import sys
+
 from loguru import logger as _logger
+
 from core.config import settings
 
 _logger.remove()

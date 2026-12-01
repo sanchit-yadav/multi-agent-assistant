@@ -1,0 +1,142 @@
+[
+  {
+    "id": "email_01",
+    "query": "Send an email to john@example.com about tomorrow's project review",
+    "expected_agent": "email",
+    "expected_collaborate": false,
+    "expected_next_agent": null
+  },
+  {
+    "id": "email_02",
+    "query": "Check my inbox for unread messages from HR",
+    "expected_agent": "email",
+    "expected_collaborate": false,
+    "expected_next_agent": null
+  },
+  {
+    "id": "email_03",
+    "query": "Draft a polite follow-up email to a client who hasn't replied in a week",
+    "expected_agent": "email",
+    "expected_collaborate": false,
+    "expected_next_agent": null
+  },
+  {
+    "id": "email_04",
+    "query": "Write a resignation notice email with two weeks notice",
+    "expected_agent": "email",
+    "expected_collaborate": false,
+    "expected_next_agent": null
+  },
+  {
+    "id": "research_01",
+    "query": "What are the major benchmarks comparing Llama 3.3 and Gemini 2.5 Flash?",
+    "expected_agent": "research",
+    "expected_collaborate": false,
+    "expected_next_agent": null
+  },
+  {
+    "id": "research_02",
+    "query": "Summarize recent FDA approvals in oncology this year with sources",
+    "expected_agent": "research",
+    "expected_collaborate": false,
+    "expected_next_agent": null
+  },
+  {
+    "id": "research_03",
+    "query": "Explain how LangGraph checkpoints work compared to Celery queues",
+    "expected_agent": "research",
+    "expected_collaborate": false,
+    "expected_next_agent": null
+  },
+  {
+    "id": "research_04",
+    "query": "Look up current interest rate decisions by the Federal Reserve",
+    "expected_agent": "research",
+    "expected_collaborate": false,
+    "expected_next_agent": null
+  },
+  {
+    "id": "calendar_01",
+    "query": "Schedule a 1-hour architecture sync on 2026-12-10 at 15:00",
+    "expected_agent": "calendar",
+    "expected_collaborate": false,
+    "expected_next_agent": null
+  },
+  {
+    "id": "calendar_02",
+    "query": "What meetings do I have on my calendar over the next 7 days?",
+    "expected_agent": "calendar",
+    "expected_collaborate": false,
+    "expected_next_agent": null
+  },
+  {
+    "id": "calendar_03",
+    "query": "Book a dentist appointment for Friday at 10:30am",
+    "expected_agent": "calendar",
+    "expected_collaborate": false,
+    "expected_next_agent": null
+  },
+  {
+    "id": "calendar_04",
+    "query": "Remind me to pay rent on the 1st of next month at 09:00",
+    "expected_agent": "calendar",
+    "expected_collaborate": false,
+    "expected_next_agent": null
+  },
+  {
+    "id": "travel_01",
+    "query": "Plan a 4-day itinerary for Kyoto on a mid-range budget",
+    "expected_agent": "travel",
+    "expected_collaborate": false,
+    "expected_next_agent": null
+  },
+  {
+    "id": "travel_02",
+    "query": "Find coordinates and nearby tourist attractions in Jaipur, India",
+    "expected_agent": "travel",
+    "expected_collaborate": false,
+    "expected_next_agent": null
+  },
+  {
+    "id": "travel_03",
+    "query": "Suggest weekend getaways near Mumbai with scenic spots",
+    "expected_agent": "travel",
+    "expected_collaborate": false,
+    "expected_next_agent": null
+  },
+  {
+    "id": "travel_04",
+    "query": "What neighborhoods are best to stay in Tokyo for first-time visitors?",
+    "expected_agent": "travel",
+    "expected_collaborate": false,
+    "expected_next_agent": null
+  },
+  {
+    "id": "collab_01",
+    "query": "Research the best season to visit Japan and create a calendar reminder for booking flights",
+    "expected_agent": "research",
+    "expected_collaborate": true,
+    "expected_next_agent": "calendar"
+  },
+  {
+    "id": "collab_02",
+    "query": "Look up top AI conferences in 2026 and email the list to team@company.com",
+    "expected_agent": "research",
+    "expected_collaborate": true,
+    "expected_next_agent": "email"
+  },
+  {
+    "id": "collab_03",
+    "query": "Plan a 3-day trip to Goa and send the itinerary by email to friend@example.com",
+    "expected_agent": "travel",
+    "expected_collaborate": true,
+    "expected_next_agent": "email"
+  },
+  {
+    "id": "collab_04",
+    "query": "Find top tourist attractions in Paris and schedule a trip planning reminder on my calendar",
+    "expected_agent": "travel",
+    "expected_collaborate": true,
+    "expected_next_agent": "calendar"
+  }
+]

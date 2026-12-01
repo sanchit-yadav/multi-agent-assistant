@@ -1,13 +1,14 @@
-from typing import Literal, Optional
-from pydantic import BaseModel, EmailStr, field_validator
 from datetime import datetime
+from typing import Literal
+
+from pydantic import BaseModel, EmailStr, field_validator
 
 
 class RoutingDecision(BaseModel):
     agent:       Literal["email", "research", "calendar", "travel"]
     reason:      str
     collaborate: bool = False
-    next_agent:  Optional[Literal["email", "research", "calendar", "travel"]] = None
+    next_agent:  Literal["email", "research", "calendar", "travel"] | None = None
 
 
 class EmailSendAction(BaseModel):
@@ -122,8 +123,10 @@ class ChatResponse(BaseModel):
     provider:     str
     latency_ms:   int
     collaborated: bool = False
-    step1_agent:  Optional[str] = None
-    step2_agent:  Optional[str] = None
+    step1_agent:  str | None = None
+    step1_reply:  str | None = None
+    step2_agent:  str | None = None
+    step2_reply:  str | None = None
 
 
 class HealthResponse(BaseModel):

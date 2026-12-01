@@ -1,14 +1,16 @@
+import json
 import os
+
 import httpx
-import streamlit as st
 import pandas as pd
+import streamlit as st
 
 API_URL = os.getenv("API_URL", "http://localhost:8000")
 
 st.set_page_config(
-    page_title = "Multi-Agent Assistant — Enterprise",
-    page_icon  = "🤖",
-    layout     = "wide",
+    page_title="Multi-Agent Assistant — Enterprise",
+    page_icon="🤖",
+    layout="wide",
 )
 
 st.markdown("""
@@ -44,18 +46,6 @@ AGENT_META = {
 MAX_MESSAGES = 20
 
 
-def api_post(endpoint: str, payload: dict) -> dict:
-    try:
-        r = httpx.post(f"{API_URL}{endpoint}", json=payload, timeout=60)
-        r.raise_for_status()
-        return r.json()
-    except httpx.HTTPStatusError as e:
-        detail = e.response.json().get("detail", str(e))
-        return {"error": detail}
-    except Exception as e:
-        return {"error": str(e)}
-
-
 def api_get(endpoint: str, params: dict = None) -> list | dict:
     try:
         r = httpx.get(f"{API_URL}{endpoint}", params=params or {}, timeout=30)
@@ -63,6 +53,109 @@ def api_get(endpoint: str, params: dict = None) -> list | dict:
         return r.json()
     except Exception as e:
         return {"error": str(e)}
+
+
+def api_delete(endpoint: str) -> dict:
+    try:
+        r = httpx.delete(f"{API_URL}{endpoint}", timeout=30)
+        r.raise_for_status()
+        return r.json()
+    except Exception as e:
+        return {"error": str(e)}
+
+
+def render_streaming_chat(payload: dict, mode: str, placeholder) -> str:
+    step1_name = ""
+    step2_name = ""
+    step1_text = ""
+    step2_text = ""
+    collaborated = False
+    active_step = 1
+    done_meta = {}
+
+    try:
+        with httpx.stream("POST", f"{API_URL}/chat/stream", json=payload, timeout=90) as r:
+            if r.status_code != 200:
+                raw = r.read().decode("utf-8", errors="ignore")
+                try:
+                    detail = json.loads(raw).get("detail", raw)
+                except Exception:
+                    detail = raw or f"HTTP {r.status_code}"
+                err_msg = f"❌ {detail}"
+                placeholder.error(err_msg)
+                return err_msg
+
+            for line in r.iter_lines():
+                if not line or not line.startswith("data: "):
+                    continue
+                ev = json.loads(line[6:])
+                ev_type = ev.get("type")
+
+                if ev_type == "route":
+                    step1_name = ev.get("agent_name", "")
+                    step2_name = ev.get("next_agent_name") or ""
+                    collaborated = bool(ev.get("collaborate"))
+                    icon = AGENT_META.get(ev.get("agent", mode), {}).get("icon", "🤖")
+                    if collaborated:
+                        placeholder.markdown(f"*🤝 Collaborating: {step1_name} → {step2_name} · streaming...*\n\n▋")
+                    else:
+                        placeholder.markdown(f"*{icon} {step1_name} · streaming...*\n\n▋")
+
+                elif ev_type == "step_start":
+                    active_step = ev.get("step", 1)
+                    if active_step == 1:
+                        step1_name = ev.get("agent_name", step1_name)
+                    else:
+                        step2_name = ev.get("agent_name", step2_name)
+
+                elif ev_type == "token":
+                    token = ev.get("token", "")
+                    step = ev.get("step", active_step)
+                    if step == 1:
+                        step1_text += token
+                    else:
+                        step2_text += token
+
+                    if collaborated:
+                        live = f"**Step 1 — {step1_name}**\n\n{step1_text}"
+                        if step == 2 or step2_text:
+                            live += f"\n\n---\n\n**Step 2 — {step2_name}**\n\n{step2_text}"
+                        placeholder.markdown(live + " ▋")
+                    else:
+                        icon = AGENT_META.get(mode, {}).get("icon", "🤖")
+                        placeholder.markdown(f"*{icon} {step1_name} · streaming...*\n\n{step1_text} ▋")
+
+                elif ev_type == "done":
+                    done_meta = ev
+
+                elif ev_type == "error":
+                    err_msg = f"❌ {ev.get('detail', 'Streaming error')}"
+                    placeholder.error(err_msg)
+                    return err_msg
+
+        provider = done_meta.get("provider", "groq")
+        latency_ms = done_meta.get("latency_ms", 0)
+        if done_meta.get("collaborated") or collaborated:
+            final_md = (
+                f"*{provider} · {latency_ms}ms*\n\n"
+                f"**Step 1 — {done_meta.get('step1_agent') or step1_name}**\n\n"
+                f"{step1_text}\n\n"
+                f"---\n\n"
+                f"**Step 2 — {done_meta.get('step2_agent') or step2_name}**\n\n"
+                f"{step2_text}"
+            )
+        else:
+            icon = AGENT_META.get(mode, {}).get("icon", "🤖")
+            agent_label = done_meta.get("agent_name") or step1_name
+            final_md = f"*{icon} {agent_label} · {provider} · {latency_ms}ms*\n\n{step1_text}"
+
+        placeholder.markdown(final_md)
+        return final_md
+
+    except Exception as e:
+        err_msg = f"❌ {str(e)}"
+        placeholder.error(err_msg)
+        return err_msg
 
 
 tab_chat, tab_logs = st.tabs(["💬  Chat", "📊  Logs Dashboard"])
@@ -76,7 +169,8 @@ with tab_chat:
     with col_side:
         st.markdown("### 🤖 Agents")
         mode = st.radio(
-            "Agent", list(AGENT_META.keys()),
+            "Agent",
+            list(AGENT_META.keys()),
             format_func=lambda x: f"{AGENT_META[x]['icon']}  {AGENT_META[x]['label']}",
             label_visibility="collapsed",
         )
@@ -90,8 +184,10 @@ with tab_chat:
         st.caption(f"Messages: `{len(st.session_state.get(f'messages_{mode}', []))}/{MAX_MESSAGES}`")
 
         if st.button("🗑️ Clear memory", use_container_width=True):
-            api_get(f"/memory/{st.session_state.session_id}", {})
-            st.session_state[f"messages_{mode}"] = []
+            api_delete(f"/memory/{st.session_state.session_id}")
+            for key in list(st.session_state.keys()):
+                if key.startswith("messages_"):
+                    st.session_state[key] = []
             st.rerun()
 
         st.markdown("---")
@@ -126,32 +222,18 @@ with tab_chat:
                 placeholder = st.empty()
                 placeholder.markdown("▋")
 
-                result = api_post("/chat", {
-                    "message":    prompt,
-                    "agent_mode": mode,
-                    "session_id": st.session_state.session_id,
+                final_content = render_streaming_chat(
+                    {
+                        "message":    prompt,
+                        "agent_mode": mode,
+                        "session_id": st.session_state.session_id,
+                    },
+                    mode,
+                    placeholder,
+                )
+                st.session_state[session_key].append({
+                    "role": "assistant", "content": final_content
                 })
-
-                if "error" in result:
-                    placeholder.error(f"❌ {result['error']}")
-                    st.session_state[session_key].append({
-                        "role": "assistant", "content": f"❌ {result['error']}"
-                    })
-                elif result.get("collaborated"):
-                    content = (
-                        f"**Step 1 — {result['step1_agent']}**\n\n"
-                        f"{result['reply'].split('Step 2')[0] if 'Step 2' in result['reply'] else result['reply']}\n\n"
-                        f"**Step 2 — {result['step2_agent']}**\n\n"
-                        f"{result['reply']}"
-                    )
-                    placeholder.markdown(content)
-                    st.session_state[session_key].append({"role": "assistant", "content": content})
-                else:
-                    label = f"*{AGENT_META.get(mode, {}).get('icon', '🤖')} {result.get('agent_name', '')} · {result.get('latency_ms', 0)}ms*\n\n"
-                    placeholder.markdown(label + result["reply"])
-                    st.session_state[session_key].append({
-                        "role": "assistant", "content": label + result["reply"]
-                    })
 
             st.rerun()
 
@@ -167,7 +249,7 @@ with tab_logs:
             st.rerun()
 
     health = api_get("/health")
-    if not health.get("error"):
+    if isinstance(health, dict) and not health.get("error"):
         services = health.get("services", {})
         c1, c2, c3, c4 = st.columns(4)
         for col, svc, label in [
@@ -177,7 +259,7 @@ with tab_logs:
             (c4, "qdrant",   "Qdrant"),
         ]:
             status = services.get(svc, "unknown")
-            icon   = "✅" if status == "ok" else "❌"
+            icon = "✅" if status == "ok" else "❌"
             with col:
                 st.markdown(f"""<div class="metric-card">
                     <div class="metric-value">{icon}</div>
@@ -195,7 +277,7 @@ with tab_logs:
     if isinstance(logs, list) and logs:
         df = pd.DataFrame(logs)
         df["timestamp"] = df["timestamp"].str[:16].str.replace("T", " ")
-        df["detail"]    = df["detail"].str[:80]
+        df["detail"] = df["detail"].str[:80]
 
         def highlight(row):
             return ["background-color: #fff5f5"] * len(row) if row.get("status") == "error" else [""] * len(row)
@@ -210,7 +292,7 @@ with tab_logs:
     if isinstance(errors, list) and errors:
         df_err = pd.DataFrame(errors)
         df_err["timestamp"] = df_err["timestamp"].str[:16].str.replace("T", " ")
-        df_err["error"]     = df_err["error"].str[:70]
+        df_err["error"] = df_err["error"].str[:70]
         st.dataframe(df_err, use_container_width=True, hide_index=True)
         unresolved = sum(1 for e in errors if not e.get("resolved"))
         if unresolved == 0:

@@ -1,7 +1,7 @@
 import os
 import sys
+
 import pytest
-import pytest_asyncio
 
 os.environ.setdefault("GROQ_API_KEY",   "test-groq-key")
 os.environ.setdefault("GEMINI_API_KEY", "test-gemini-key")

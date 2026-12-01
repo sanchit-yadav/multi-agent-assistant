@@ -1,14 +1,14 @@
 import pytest
 from pydantic import ValidationError
+
 from core.pydantic_schemas import (
-    RoutingDecision,
-    EmailSendAction,
     CalendarCreateAction,
     CalendarListAction,
-    TravelSearchPlace,
     ChatRequest,
+    EmailSendAction,
+    RoutingDecision,
+    TravelSearchPlace,
 )
-
 
 # ── RoutingDecision ───────────────────────────────────────────────────────────
 

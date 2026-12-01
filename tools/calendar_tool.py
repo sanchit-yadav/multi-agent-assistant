@@ -1,10 +1,13 @@
 from datetime import datetime, timedelta
+
 from googleapiclient.discovery import build
+
 from core.logger import logger
 
 
 def _get_creds():
-    import os, sys
+    import os
+    import sys
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     from auth.google_auth import get_google_credentials
     return get_google_credentials()
