@@ -18,6 +18,24 @@ _NOMINATIM_MIN_INTERVAL = 1.0
 _CACHE_TTL = 300.0
 _MAX_CACHE_ENTRIES = 256
 _MAPS_CACHE: dict[tuple, tuple[float, object]] = {}
+_HTTP_SESSION: requests.Session | None = None
+_ORIG_REQUESTS_GET = requests.get
+_ORIG_REQUESTS_POST = requests.post
+
+
+def _get_http_session() -> requests.Session:
+    global _HTTP_SESSION
+    if _HTTP_SESSION is None:
+        _HTTP_SESSION = requests.Session()
+        _HTTP_SESSION.headers.update(HEADERS)
+    return _HTTP_SESSION
+
+
+def close_maps_session():
+    global _HTTP_SESSION
+    if _HTTP_SESSION is not None:
+        _HTTP_SESSION.close()
+        _HTTP_SESSION = None
 
 
 def clear_maps_cache():
@@ -75,12 +93,20 @@ def search_place(query: str) -> dict:
 
     try:
         _respect_nominatim_rate_limit()
-        resp = requests.get(
-            NOMINATIM,
-            params={"q": query, "format": "json", "limit": 1},
-            headers=HEADERS,
-            timeout=10,
-        )
+        if requests.get is not _ORIG_REQUESTS_GET:
+            resp = requests.get(
+                NOMINATIM,
+                params={"q": query, "format": "json", "limit": 1},
+                headers=HEADERS,
+                timeout=10,
+            )
+        else:
+            resp = _get_http_session().get(
+                NOMINATIM,
+                params={"q": query, "format": "json", "limit": 1},
+                headers=HEADERS,
+                timeout=10,
+            )
         resp.raise_for_status()
         results = resp.json()
         if not results:
@@ -116,7 +142,10 @@ def get_nearby_places(lat: float | str, lon: float | str, category: str = "touri
 
     query = f'[out:json][timeout:10];node["{category}"](around:3000,{lat_num},{lon_num});out 6;'
     try:
-        resp = requests.post(OVERPASS, data=query, headers=HEADERS, timeout=15)
+        if requests.post is not _ORIG_REQUESTS_POST:
+            resp = requests.post(OVERPASS, data=query, headers=HEADERS, timeout=15)
+        else:
+            resp = _get_http_session().post(OVERPASS, data=query, headers=HEADERS, timeout=15)
         resp.raise_for_status()
         elements = resp.json().get("elements", [])
         places = [

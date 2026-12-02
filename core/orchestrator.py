@@ -266,25 +266,31 @@ async def _load_agent_context(
 
 
 def _call_agent_chat(agent, prompt: str, semantic_context: str, sink, timezone: str | None, step_num: int) -> str:
-    if not hasattr(agent, "chat") and hasattr(agent, "chat_stream"):
-        chunks: list[str] = []
-        for tok in agent.chat_stream(prompt, semantic_context=semantic_context):
-            chunks.append(tok)
-            if sink is not None:
-                sink({"type": "token", "step": step_num, "token": tok})
-        return "".join(chunks)
+    from core.observability import trace_agent_call
 
-    params = inspect.signature(agent.chat).parameters
-    kwargs: dict = {}
-    if "semantic_context" in params:
-        kwargs["semantic_context"] = semantic_context
-    if "event_sink" in params:
-        kwargs["event_sink"] = sink
-    if "timezone" in params:
-        kwargs["timezone"] = timezone
-    if "step_num" in params:
-        kwargs["step_num"] = step_num
-    return agent.chat(prompt, **kwargs)
+    @trace_agent_call(getattr(agent, "name", "Agent"))
+    def _run_traced(user_message: str) -> str:
+        if not hasattr(agent, "chat") and hasattr(agent, "chat_stream"):
+            chunks: list[str] = []
+            for tok in agent.chat_stream(user_message, semantic_context=semantic_context):
+                chunks.append(tok)
+                if sink is not None:
+                    sink({"type": "token", "step": step_num, "token": tok})
+            return "".join(chunks)
+
+        params = inspect.signature(agent.chat).parameters
+        kwargs: dict = {}
+        if "semantic_context" in params:
+            kwargs["semantic_context"] = semantic_context
+        if "event_sink" in params:
+            kwargs["event_sink"] = sink
+        if "timezone" in params:
+            kwargs["timezone"] = timezone
+        if "step_num" in params:
+            kwargs["step_num"] = step_num
+        return agent.chat(user_message, **kwargs)
+
+    return _run_traced(prompt)
 
 
 async def _run_agent(
@@ -448,10 +454,14 @@ def should_collaborate(state: AgentState) -> Literal["collaborate", "end"]:
     return "collaborate" if state.get("collaborate") and state.get("next_agent") else "end"
 
 
+async def router_async_node(state: AgentState, config: RunnableConfig | None = None) -> dict:
+    return await asyncio.to_thread(router_node, state, config)
+
+
 def build_graph():
     g = StateGraph(AgentState)
     for name, fn in [
-        ("router", router_node),
+        ("router", router_async_node),
         ("email", email_node),
         ("research", research_node),
         ("calendar", calendar_node),
@@ -569,19 +579,25 @@ async def stream_graph(
     task = asyncio.create_task(_invoke())
 
     final_state = None
-    while True:
-        ev = await queue.get()
-        ev_type = ev.get("type")
-        if ev_type == "_graph_done":
-            final_state = ev["state"]
-            break
-        if ev_type == "_graph_err":
+    try:
+        while True:
+            ev = await queue.get()
+            ev_type = ev.get("type")
+            if ev_type == "_graph_done":
+                final_state = ev["state"]
+                break
+            if ev_type == "_graph_err":
+                await task
+                yield {"type": "error", "detail": "Request processing failed.", "errors": []}
+                return
+            yield ev
+    finally:
+        if not task.done():
+            task.cancel()
+        try:
             await task
-            yield {"type": "error", "detail": "Request processing failed.", "errors": []}
-            return
-        yield ev
-
-    await task
+        except asyncio.CancelledError:
+            pass
     if final_state and final_state.get("error"):
         yield {
             "type": "error",

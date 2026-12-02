@@ -72,6 +72,7 @@ def redact_pii(text: str, max_len: int = 120) -> str:
         return ""
     masked = EMAIL_RE.sub("[redacted-email]", text)
     masked = SECRET_RE.sub("[redacted-secret]", masked)
+    masked = re.sub(r"(?<!\w)(?:\+?\d{1,3}[\s.-]?)?\(?\d{3}\)?[\s.-]?\d{3}[\s.-]?\d{4}(?!\w)", "[redacted-phone]", masked)
     return masked[:max_len]
 
 

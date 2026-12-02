@@ -1,13 +1,20 @@
 from core.config import settings
 from core.logger import logger
 
+_tavily_cache: tuple[type, str, object] | None = None
+
 
 def search_with_status(query: str, max_results: int = 5) -> dict:
+    global _tavily_cache
     tavily_err = ""
     try:
         from tavily import TavilyClient
 
-        client = TavilyClient(api_key=settings.tavily_api_key)
+        if _tavily_cache and _tavily_cache[0] is TavilyClient and _tavily_cache[1] == settings.tavily_api_key:
+            client = _tavily_cache[2]
+        else:
+            client = TavilyClient(api_key=settings.tavily_api_key)
+            _tavily_cache = (TavilyClient, settings.tavily_api_key, client)
         results = client.search(query=query, max_results=max_results)
         items = [
             {

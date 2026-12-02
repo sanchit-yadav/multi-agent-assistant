@@ -45,6 +45,53 @@ def _bind_tools_if_needed(llm, tools: list | None, max_tokens: int | None = None
     return bound
 
 
+_SHARED_GROQ_CLIENTS: dict[tuple, ChatGroq] = {}
+_SHARED_GEMINI_CLIENTS: dict[tuple, ChatGoogleGenerativeAI] = {}
+
+
+def clear_shared_llm_clients():
+    _SHARED_GROQ_CLIENTS.clear()
+    _SHARED_GEMINI_CLIENTS.clear()
+
+
+def _get_shared_groq_client(streaming: bool = False, max_tokens: int | None = None) -> ChatGroq:
+    key = (settings.groq_api_key, settings.groq_model, streaming, max_tokens)
+    client = _SHARED_GROQ_CLIENTS.get(key)
+    if client is None:
+        kwargs: dict = {
+            "api_key": settings.groq_api_key,
+            "model": settings.groq_model,
+            "temperature": 0.3,
+            "streaming": streaming,
+            "timeout": 30.0,
+            "max_retries": 1,
+        }
+        if max_tokens is not None:
+            kwargs["max_tokens"] = max_tokens
+            kwargs["reasoning_effort"] = "low"
+        client = ChatGroq(**kwargs)
+        _SHARED_GROQ_CLIENTS[key] = client
+    return client
+
+
+def _get_shared_gemini_client(max_tokens: int | None = None) -> ChatGoogleGenerativeAI:
+    key = (settings.gemini_api_key, settings.gemini_model, max_tokens)
+    client = _SHARED_GEMINI_CLIENTS.get(key)
+    if client is None:
+        kwargs: dict = {
+            "model": settings.gemini_model,
+            "google_api_key": settings.gemini_api_key,
+            "temperature": 0.3,
+            "timeout": 30.0,
+            "max_retries": 1,
+        }
+        if max_tokens is not None:
+            kwargs["max_output_tokens"] = max_tokens
+        client = ChatGoogleGenerativeAI(**kwargs)
+        _SHARED_GEMINI_CLIENTS[key] = client
+    return client
+
+
 class BaseAgent:
     SYSTEM_PROMPT: str = ""
     TOOLS:         list = []
@@ -62,38 +109,22 @@ class BaseAgent:
         self.errors: list[dict] = []
         self.pending_actions: list[dict] = []
         self.needs_input: bool = False
-        self._groq = ChatGroq(api_key=settings.groq_api_key, model=settings.groq_model, temperature=0.3)
-        self._gemini = ChatGoogleGenerativeAI(
-            model=settings.gemini_model,
-            google_api_key=settings.gemini_api_key,
-            temperature=0.3,
-        )
+        self._groq = _get_shared_groq_client(streaming=False)
+        self._gemini = _get_shared_gemini_client()
 
     def _get_groq_llm(self, max_tokens: int | None = None, streaming: bool = False):
-        if not streaming or not isinstance(self._groq, ChatGroq):
+        if not isinstance(self._groq, ChatGroq):
             return self._groq
-        kwargs: dict = {
-            "api_key": settings.groq_api_key,
-            "model": settings.groq_model,
-            "temperature": 0.3,
-            "streaming": True,
-        }
-        if max_tokens is not None:
-            kwargs["max_tokens"] = max_tokens
-            kwargs["reasoning_effort"] = "low"
-        return ChatGroq(**kwargs)
+        if not streaming and max_tokens is None:
+            return self._groq
+        return _get_shared_groq_client(streaming=streaming, max_tokens=max_tokens)
 
     def _get_gemini_llm(self, max_tokens: int | None = None, streaming: bool = False):
-        if not streaming or not isinstance(self._gemini, ChatGoogleGenerativeAI):
+        if not isinstance(self._gemini, ChatGoogleGenerativeAI):
             return self._gemini
-        kwargs: dict = {
-            "model": settings.gemini_model,
-            "google_api_key": settings.gemini_api_key,
-            "temperature": 0.3,
-        }
-        if max_tokens is not None:
-            kwargs["max_output_tokens"] = max_tokens
-        return ChatGoogleGenerativeAI(**kwargs)
+        if not streaming and max_tokens is None:
+            return self._gemini
+        return _get_shared_gemini_client(max_tokens=max_tokens)
 
     def _system_prompt_for_turn(self, timezone: str | None = None) -> str:
         return self.SYSTEM_PROMPT

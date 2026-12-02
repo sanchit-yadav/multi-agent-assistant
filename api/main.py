@@ -5,7 +5,6 @@ import uuid
 from contextlib import asynccontextmanager
 
 from fastapi import (
-    BackgroundTasks,
     Depends,
     FastAPI,
     HTTPException,
@@ -17,8 +16,8 @@ from fastapi import (
     Path as FastApiPath,
 )
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
-from sqlalchemy import desc, select, text
+from fastapi.responses import JSONResponse, StreamingResponse
+from sqlalchemy import select
 
 from core.auth import (
     AuthenticatedUser,
@@ -30,6 +29,7 @@ from core.auth import (
 from core.config import settings
 from core.guardrails import redact_pii, validate_user_input
 from core.logger import logger
+from core.observability import shutdown_observability, trace_request
 from core.orchestrator import GraphExecutionError, run_graph, stream_graph
 from core.pydantic_schemas import (
     SESSION_ID_PATTERN,
@@ -43,39 +43,44 @@ from core.pydantic_schemas import (
     PendingActionOut,
 )
 from db.postgres import (
-    ActionLog,
     AsyncSessionLocal,
-    ErrorLog,
     PendingAction,
     cancel_pending_action,
+    check_postgres_health,
     claim_pending_action_for_execution,
     clear_session_history,
     clear_user_pending_actions,
+    close_db,
     create_pending_action,
-    engine,
     finalize_pending_action,
     get_db,
     init_db,
+    list_action_logs,
+    list_error_logs,
     list_pending_actions,
     purge_expired_logs,
     save_action_log,
     save_error_log,
     save_message,
 )
-from db.qdrant_client import check_qdrant_health, delete_user_vectors, store_memory
+from db.qdrant_client import check_qdrant_health, close_qdrant, delete_user_vectors, store_memory
 from db.redis_client import (
     check_redis_health,
     clear_hot_memory,
+    close_redis,
     get_rate_limit_count,
     increment_rate_limit,
 )
+from tools.maps_tool import close_maps_session
 
 MAX_REQUESTS_PER_HOUR = 50
+_background_tasks: set[asyncio.Task] = set()
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     logger.info(f"Starting [{settings.app_env}]")
+    settings.validate_runtime_security()
     await init_db()
     try:
         async with AsyncSessionLocal() as db:
@@ -92,6 +97,13 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         logger.warning(f"Qdrant init skipped: {e}")
     yield
+    if _background_tasks:
+        await asyncio.gather(*_background_tasks, return_exceptions=True)
+    shutdown_observability()
+    await close_qdrant()
+    await close_redis()
+    await close_db()
+    close_maps_session()
     logger.info("Shutting down")
 
 
@@ -139,22 +151,45 @@ async def check_rate_limit(
     return user_bucket, ip_bucket
 
 
-@app.get("/health", response_model=HealthResponse)
-async def health():
+async def _collect_dependency_health() -> tuple[str, dict[str, str]]:
+    pg_status, redis_status, qdrant_status = await asyncio.gather(
+        check_postgres_health(),
+        check_redis_health(),
+        check_qdrant_health(),
+    )
     services = {
         "api": "ok",
-        "postgres": "unknown",
-        "redis": await check_redis_health(),
-        "qdrant": await check_qdrant_health(),
+        "postgres": pg_status,
+        "redis": redis_status,
+        "qdrant": qdrant_status,
     }
-    try:
-        async with engine.connect() as conn:
-            await conn.execute(text("SELECT 1"))
-        services["postgres"] = "ok"
-    except Exception as e:
-        logger.warning(f"Postgres health check failed: {e}")
-        services["postgres"] = "error"
-    return HealthResponse(status="ok", env=settings.app_env, services=services)
+    if pg_status != "ok":
+        overall = "error"
+    elif redis_status != "ok" or qdrant_status != "ok":
+        overall = "degraded"
+    else:
+        overall = "ok"
+    return overall, services
+
+
+@app.get("/health/live")
+async def health_live():
+    return {"status": "ok", "env": settings.app_env}
+
+
+@app.get("/health/ready", response_model=HealthResponse)
+async def health_ready(strict: bool = False):
+    overall, services = await _collect_dependency_health()
+    body = HealthResponse(status=overall, env=settings.app_env, services=services)
+    if overall == "error" or (strict and overall != "ok"):
+        return JSONResponse(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, content=body.model_dump())
+    return body
+
+
+@app.get("/health", response_model=HealthResponse)
+async def health():
+    overall, services = await _collect_dependency_health()
+    return HealthResponse(status=overall, env=settings.app_env, services=services)
 
 
 @app.post("/auth/demo", response_model=DemoAuthResponse)
@@ -177,6 +212,24 @@ async def _store_semantic_memories(
     user_id: str, session_id: str, agent_key: str, user_text: str, assistant_text: str
 ):
     await store_memory(user_id, agent_key, session_id, f"User: {user_text}\nAssistant: {assistant_text}")
+
+
+def _on_semantic_task_done(task: asyncio.Task):
+    _background_tasks.discard(task)
+    if task.cancelled():
+        return
+    exc = task.exception()
+    if exc is not None:
+        logger.error(f"Background semantic memory write failed: {exc}")
+
+
+def _schedule_semantic_memory(
+    user_id: str, session_id: str, agent_key: str, user_text: str, assistant_text: str
+) -> asyncio.Task:
+    task = asyncio.create_task(_store_semantic_memories(user_id, session_id, agent_key, user_text, assistant_text))
+    _background_tasks.add(task)
+    task.add_done_callback(_on_semantic_task_done)
+    return task
 
 
 async def _persist_chat_results(
@@ -240,7 +293,6 @@ async def _persist_chat_results(
 @app.post("/chat", response_model=ChatResponse)
 async def chat(
     request: ChatRequest,
-    background_tasks: BackgroundTasks,
     user: AuthenticatedUser = Depends(get_current_user),
     rate_buckets: tuple[str, str] = Depends(check_rate_limit),
     db=Depends(get_db),
@@ -261,34 +313,35 @@ async def chat(
     if request.timezone is not None:
         graph_kwargs["timezone"] = request.timezone
 
-    try:
-        state = await run_graph(
-            clean,
-            **graph_kwargs,
-        )
-    except GraphExecutionError as e:
-        logger.error(f"Graph execution failed for user={user.user_id}: {e}")
-        async with AsyncSessionLocal() as err_db:
-            for err in e.errors or [{"agent": "orchestrator", "provider": "langgraph", "error": str(e), "fallback": "", "resolved": False}]:
-                await save_error_log(
-                    err_db,
-                    user.user_id,
-                    err.get("agent", "orchestrator"),
-                    err.get("provider", "langgraph"),
-                    redact_pii(err.get("error", str(e))),
-                    fallback=err.get("fallback", ""),
-                    resolved=err.get("resolved", False),
-                )
-            await err_db.commit()
-        raise HTTPException(status_code=500, detail="Internal error while processing your request.")
-    except Exception as e:
-        logger.error(f"Graph error for user={user.user_id}: {e}")
-        async with AsyncSessionLocal() as err_db:
-            await save_error_log(
-                err_db, user.user_id, "orchestrator", "langgraph", redact_pii(str(e)), fallback="", resolved=False
+    with trace_request("api.chat", user.user_id, request.session_id, clean):
+        try:
+            state = await run_graph(
+                clean,
+                **graph_kwargs,
             )
-            await err_db.commit()
-        raise HTTPException(status_code=500, detail="Internal error while processing your request.")
+        except GraphExecutionError as e:
+            logger.error(f"Graph execution failed for user={user.user_id}: {e}")
+            async with AsyncSessionLocal() as err_db:
+                for err in e.errors or [{"agent": "orchestrator", "provider": "langgraph", "error": str(e), "fallback": "", "resolved": False}]:
+                    await save_error_log(
+                        err_db,
+                        user.user_id,
+                        err.get("agent", "orchestrator"),
+                        err.get("provider", "langgraph"),
+                        redact_pii(err.get("error", str(e))),
+                        fallback=err.get("fallback", ""),
+                        resolved=err.get("resolved", False),
+                    )
+                await err_db.commit()
+            raise HTTPException(status_code=500, detail="Internal error while processing your request.")
+        except Exception as e:
+            logger.error(f"Graph error for user={user.user_id}: {e}")
+            async with AsyncSessionLocal() as err_db:
+                await save_error_log(
+                    err_db, user.user_id, "orchestrator", "langgraph", redact_pii(str(e)), fallback="", resolved=False
+                )
+                await err_db.commit()
+            raise HTTPException(status_code=500, detail="Internal error while processing your request.")
 
     primary_agent = state.get("current_agent", "research")
     step1_reply = state.get("step1_reply")
@@ -299,12 +352,12 @@ async def chat(
     pending_out = await _persist_chat_results(db, user.user_id, request.session_id, clean, state)
 
     if primary_agent and not state.get("error"):
-        background_tasks.add_task(
-            _store_semantic_memories, user.user_id, request.session_id, primary_agent, clean, step1_reply or final_reply
+        _schedule_semantic_memory(
+            user.user_id, request.session_id, primary_agent, clean, step1_reply or final_reply
         )
     if step2_agent and step2_reply and state.get("next_agent"):
-        background_tasks.add_task(
-            _store_semantic_memories, user.user_id, request.session_id, state["next_agent"], clean, step2_reply
+        _schedule_semantic_memory(
+            user.user_id, request.session_id, state["next_agent"], clean, step2_reply
         )
 
     return ChatResponse(
@@ -324,6 +377,7 @@ async def chat(
 @app.post("/chat/stream")
 async def chat_stream(
     request: ChatRequest,
+    http_request: Request,
     user: AuthenticatedUser = Depends(get_current_user),
     rate_buckets: tuple[str, str] = Depends(check_rate_limit),
 ):
@@ -345,37 +399,44 @@ async def chat_stream(
         if request.timezone is not None:
             stream_kwargs["timezone"] = request.timezone
 
-        try:
-            async for event in stream_graph(
-                clean,
-                **stream_kwargs,
-            ):
-                if event.get("type") == "error":
-                    async with AsyncSessionLocal() as err_db:
-                        for err in event.get("errors") or [
-                            {"agent": "orchestrator", "provider": "langgraph", "error": event.get("detail", ""), "fallback": "", "resolved": False}
-                        ]:
-                            await save_error_log(
-                                err_db,
-                                user.user_id,
-                                err.get("agent", "orchestrator"),
-                                err.get("provider", "langgraph"),
-                                redact_pii(err.get("error", "")),
-                                fallback=err.get("fallback", ""),
-                                resolved=err.get("resolved", False),
-                            )
-                        await err_db.commit()
-                    yield f"data: {json.dumps({'type': 'error', 'detail': event.get('detail', 'Request processing failed.')})}\n\n"
-                    return
-                if event.get("type") == "done":
-                    final_state = event.pop("state", None)
-                    done_event = event
-                    break
-                yield f"data: {json.dumps(event)}\n\n"
-        except Exception as e:
-            logger.error(f"Stream graph error for user={user.user_id}: {e}")
-            yield f"data: {json.dumps({'type': 'error', 'detail': 'Internal error while streaming response.'})}\n\n"
-            return
+        with trace_request("api.chat_stream", user.user_id, request.session_id, clean):
+            try:
+                async for event in stream_graph(
+                    clean,
+                    **stream_kwargs,
+                ):
+                    if await http_request.is_disconnected():
+                        logger.info(f"Client disconnected during SSE stream (user={user.user_id})")
+                        return
+                    if event.get("type") == "error":
+                        async with AsyncSessionLocal() as err_db:
+                            for err in event.get("errors") or [
+                                {"agent": "orchestrator", "provider": "langgraph", "error": event.get("detail", ""), "fallback": "", "resolved": False}
+                            ]:
+                                await save_error_log(
+                                    err_db,
+                                    user.user_id,
+                                    err.get("agent", "orchestrator"),
+                                    err.get("provider", "langgraph"),
+                                    redact_pii(err.get("error", "")),
+                                    fallback=err.get("fallback", ""),
+                                    resolved=err.get("resolved", False),
+                                )
+                            await err_db.commit()
+                        yield f"data: {json.dumps({'type': 'error', 'detail': event.get('detail', 'Request processing failed.')})}\n\n"
+                        return
+                    if event.get("type") == "done":
+                        final_state = event.pop("state", None)
+                        done_event = event
+                        break
+                    yield f"data: {json.dumps(event)}\n\n"
+            except asyncio.CancelledError:
+                logger.info(f"SSE stream cancelled (user={user.user_id})")
+                return
+            except Exception as e:
+                logger.error(f"Stream graph error for user={user.user_id}: {e}")
+                yield f"data: {json.dumps({'type': 'error', 'detail': 'Internal error while streaming response.'})}\n\n"
+                return
 
         pending_out: list[PendingActionOut] = []
         if final_state:
@@ -391,17 +452,14 @@ async def chat_stream(
             for p in pending_out:
                 yield f"data: {json.dumps({'type': 'pending_action', 'pending_action': p.model_dump()})}\n\n"
 
-            try:
-                primary_agent = final_state.get("current_agent", "research")
-                if primary_agent and not final_state.get("error"):
-                    step1_reply = final_state.get("step1_reply") or final_state.get("agent_output", "")
-                    await _store_semantic_memories(user.user_id, request.session_id, primary_agent, clean, step1_reply)
-                if final_state.get("step2_agent") and final_state.get("step2_reply") and final_state.get("next_agent"):
-                    await _store_semantic_memories(
-                        user.user_id, request.session_id, final_state["next_agent"], clean, final_state["step2_reply"]
-                    )
-            except Exception as e:
-                logger.warning(f"Stream Qdrant store failed: {e}")
+            primary_agent = final_state.get("current_agent", "research")
+            if primary_agent and not final_state.get("error"):
+                step1_reply = final_state.get("step1_reply") or final_state.get("agent_output", "")
+                _schedule_semantic_memory(user.user_id, request.session_id, primary_agent, clean, step1_reply)
+            if final_state.get("step2_agent") and final_state.get("step2_reply") and final_state.get("next_agent"):
+                _schedule_semantic_memory(
+                    user.user_id, request.session_id, final_state["next_agent"], clean, final_state["step2_reply"]
+                )
 
         if done_event:
             done_event["pending_actions"] = [p.model_dump() for p in pending_out]
@@ -418,10 +476,11 @@ async def chat_stream(
 async def get_approvals(
     status_filter: str | None = Query(default=None, alias="status"),
     limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
     user: AuthenticatedUser = Depends(get_current_user),
     db=Depends(get_db),
 ):
-    rows = await list_pending_actions(db, user.user_id, status_filter=status_filter, limit=limit)
+    rows = await list_pending_actions(db, user.user_id, status_filter=status_filter, limit=limit, offset=offset)
     return [_to_pending_out(r) for r in rows]
 
 
@@ -523,18 +582,11 @@ async def cancel_action(
 async def get_action_logs(
     agent: str | None = None,
     limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
     user: AuthenticatedUser = Depends(get_current_user),
     db=Depends(get_db),
 ):
-    q = (
-        select(ActionLog)
-        .where(ActionLog.user_id == user.user_id)
-        .order_by(desc(ActionLog.created_at))
-        .limit(limit)
-    )
-    if agent and agent != "all":
-        q = q.where(ActionLog.agent == agent)
-    rows = (await db.execute(q)).scalars().all()
+    rows = await list_action_logs(db, user.user_id, agent=agent, limit=limit, offset=offset)
     return [
         {
             "agent": r.agent,
@@ -550,16 +602,11 @@ async def get_action_logs(
 @app.get("/logs/errors")
 async def get_error_logs(
     limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
     user: AuthenticatedUser = Depends(get_current_user),
     db=Depends(get_db),
 ):
-    q = (
-        select(ErrorLog)
-        .where(ErrorLog.user_id == user.user_id)
-        .order_by(desc(ErrorLog.created_at))
-        .limit(limit)
-    )
-    rows = (await db.execute(q)).scalars().all()
+    rows = await list_error_logs(db, user.user_id, limit=limit, offset=offset)
     return [
         {
             "agent": r.agent,
