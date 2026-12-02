@@ -146,29 +146,54 @@ async def test_router_dual_failure_returns_explicit_error_without_guessing_agent
     assert not any(ev["type"] == "step_start" for ev in events)
 
 
-def _load_live_env_settings():
+def _load_live_env_settings(monkeypatch):
+    from dotenv import dotenv_values
+
     from core.config import Settings
 
-    return Settings(_env_file=".env")
+    env_vals = {k: v for k, v in dotenv_values(".env").items() if v is not None}
+    groq_key = env_vals.get("GROQ_API_KEY") or os.getenv("GROQ_API_KEY", "")
+    gemini_key = env_vals.get("GEMINI_API_KEY") or os.getenv("GEMINI_API_KEY", "")
+    tavily_key = env_vals.get("TAVILY_API_KEY") or os.getenv("TAVILY_API_KEY", "unused")
+    if not groq_key or groq_key.startswith("test-"):
+        pytest.fail("GROQ_API_KEY missing or test placeholder in .env")
+    if not gemini_key or gemini_key.startswith("test-"):
+        pytest.fail("GEMINI_API_KEY missing or test placeholder in .env")
+
+    monkeypatch.setenv("GROQ_API_KEY", groq_key)
+    monkeypatch.setenv("GEMINI_API_KEY", gemini_key)
+    monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
+    return Settings(
+        _env_file=".env",
+        groq_api_key=groq_key,
+        gemini_api_key=gemini_key,
+        tavily_api_key=tavily_key,
+    )
 
 
 @pytest.mark.skipif(os.getenv("RUN_LIVE_SMOKE") != "1", reason="Set RUN_LIVE_SMOKE=1 to run live model smoke tests")
-def test_live_smoke_groq_model():
+def test_live_smoke_groq_model(monkeypatch):
     from langchain_core.messages import HumanMessage
     from langchain_groq import ChatGroq
 
-    live = _load_live_env_settings()
-    llm = ChatGroq(api_key=live.groq_api_key, model=live.groq_model, temperature=0.0, max_tokens=16)
+    live = _load_live_env_settings(monkeypatch)
+    llm = ChatGroq(
+        api_key=live.groq_api_key,
+        model=live.groq_model,
+        temperature=0.0,
+        max_tokens=256,
+        reasoning_effort="low",
+    )
     resp = llm.invoke([HumanMessage(content="Reply with only the word OK")])
-    assert resp.content and resp.content.strip()
+    assert resp.content and "ok" in resp.content.lower()
 
 
 @pytest.mark.skipif(os.getenv("RUN_LIVE_SMOKE") != "1", reason="Set RUN_LIVE_SMOKE=1 to run live model smoke tests")
-def test_live_smoke_gemini_model():
+def test_live_smoke_gemini_model(monkeypatch):
     from langchain_core.messages import HumanMessage
     from langchain_google_genai import ChatGoogleGenerativeAI
 
-    live = _load_live_env_settings()
+    live = _load_live_env_settings(monkeypatch)
     llm = ChatGoogleGenerativeAI(model=live.gemini_model, google_api_key=live.gemini_api_key, temperature=0.0)
     resp = llm.invoke([HumanMessage(content="Reply with only the word OK")])
     assert resp.content
@@ -179,9 +204,21 @@ def test_live_smoke_gemini_embedding_2(monkeypatch):
     from core import config
     from db import qdrant_client
 
-    live = _load_live_env_settings()
+    live = _load_live_env_settings(monkeypatch)
     monkeypatch.setattr(config, "settings", live)
     monkeypatch.setattr(qdrant_client, "settings", live)
-    vec = qdrant_client._embed_text("Plan a trip to Japan")
-    assert len(vec) == 768
-    assert all(isinstance(v, float) for v in vec)
+    v_trip = qdrant_client._embed_text("Plan a 5-day spring trip to Tokyo and Kyoto")
+    v_query = qdrant_client._embed_text("Japan travel itinerary")
+    v_other = qdrant_client._embed_text("Quarterly corporate tax depreciation schedule")
+
+    assert len(v_trip) == 768
+    assert all(isinstance(v, float) for v in v_trip)
+
+    def _cos(a: list[float], b: list[float]) -> float:
+        dot = sum(x * y for x, y in zip(a, b))
+        return dot / (math.sqrt(sum(x * x for x in a)) * math.sqrt(sum(y * y for y in b)))
+
+    sim_related = _cos(v_trip, v_query)
+    sim_unrelated = _cos(v_trip, v_other)
+    assert sim_related > sim_unrelated
+    print(f"\n[gemini-embedding-2 768d] related={sim_related:.3f}, unrelated={sim_unrelated:.3f}")

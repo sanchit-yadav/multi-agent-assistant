@@ -42,7 +42,8 @@ _router_llm = ChatGroq(
     api_key=settings.groq_api_key,
     model=settings.groq_model,
     temperature=0.1,
-    max_tokens=150,
+    max_tokens=512,
+    reasoning_effort="low",
 )
 
 _router_gemini_llm = ChatGoogleGenerativeAI(
