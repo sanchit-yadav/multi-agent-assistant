@@ -1,13 +1,59 @@
 import math
+import threading
+import time
 
 import requests
 
+from core.config import settings
 from core.logger import logger
 from core.pydantic_schemas import ALLOWED_OVERPASS_CATEGORIES
 
 NOMINATIM = "https://nominatim.openstreetmap.org/search"
-OVERPASS  = "https://overpass-api.de/api/interpreter"
-HEADERS   = {"User-Agent": "EnterpriseMultiAgent/2.0"}
+OVERPASS = "https://overpass-api.de/api/interpreter"
+HEADERS = {"User-Agent": settings.osm_user_agent}
+
+_OSM_LOCK = threading.Lock()
+_last_nominatim_call = 0.0
+_NOMINATIM_MIN_INTERVAL = 1.0
+_CACHE_TTL = 300.0
+_MAX_CACHE_ENTRIES = 256
+_MAPS_CACHE: dict[tuple, tuple[float, object]] = {}
+
+
+def clear_maps_cache():
+    global _last_nominatim_call
+    with _OSM_LOCK:
+        _MAPS_CACHE.clear()
+        _last_nominatim_call = 0.0
+
+
+def _cache_get(key: tuple):
+    with _OSM_LOCK:
+        entry = _MAPS_CACHE.get(key)
+        if not entry:
+            return None
+        expires_at, value = entry
+        if time.monotonic() > expires_at:
+            _MAPS_CACHE.pop(key, None)
+            return None
+        return value
+
+
+def _cache_set(key: tuple, value: object):
+    with _OSM_LOCK:
+        if len(_MAPS_CACHE) >= _MAX_CACHE_ENTRIES:
+            oldest = next(iter(_MAPS_CACHE))
+            _MAPS_CACHE.pop(oldest, None)
+        _MAPS_CACHE[key] = (time.monotonic() + _CACHE_TTL, value)
+
+
+def _respect_nominatim_rate_limit():
+    global _last_nominatim_call
+    with _OSM_LOCK:
+        elapsed = time.monotonic() - _last_nominatim_call
+        if _last_nominatim_call > 0 and elapsed < _NOMINATIM_MIN_INTERVAL:
+            time.sleep(_NOMINATIM_MIN_INTERVAL - elapsed)
+        _last_nominatim_call = time.monotonic()
 
 
 def _parse_coord(value: float | str, min_val: float, max_val: float) -> float | None:
@@ -21,21 +67,33 @@ def _parse_coord(value: float | str, min_val: float, max_val: float) -> float | 
 
 
 def search_place(query: str) -> dict:
+    norm = query.strip().lower()
+    cache_key = ("search_place", norm)
+    cached = _cache_get(cache_key)
+    if cached is not None:
+        return dict(cached)
+
     try:
+        _respect_nominatim_rate_limit()
         resp = requests.get(
-            NOMINATIM, params={"q": query, "format": "json", "limit": 1},
-            headers=HEADERS, timeout=10,
+            NOMINATIM,
+            params={"q": query, "format": "json", "limit": 1},
+            headers=HEADERS,
+            timeout=10,
         )
+        resp.raise_for_status()
         results = resp.json()
         if not results:
             return {"error": f"No location found for '{query}'"}
         p = results[0]
-        return {
-            "name":      p.get("display_name", ""),
-            "latitude":  p.get("lat", ""),
+        data = {
+            "name": p.get("display_name", ""),
+            "latitude": p.get("lat", ""),
             "longitude": p.get("lon", ""),
-            "map_url":   f"https://www.openstreetmap.org/#map=14/{p['lat']}/{p['lon']}",
+            "map_url": f"https://www.openstreetmap.org/#map=14/{p['lat']}/{p['lon']}",
         }
+        _cache_set(cache_key, data)
+        return dict(data)
     except Exception as e:
         logger.error(f"search_place failed: {e}")
         return {"error": str(e)}
@@ -51,11 +109,17 @@ def get_nearby_places(lat: float | str, lon: float | str, category: str = "touri
         logger.warning("get_nearby_places rejected unsupported category")
         return []
 
-    query = f'[out:json];node["{category}"](around:3000,{lat_num},{lon_num});out 6;'
+    cache_key = ("nearby", round(lat_num, 4), round(lon_num, 4), category)
+    cached = _cache_get(cache_key)
+    if cached is not None:
+        return list(cached)
+
+    query = f'[out:json][timeout:10];node["{category}"](around:3000,{lat_num},{lon_num});out 6;'
     try:
         resp = requests.post(OVERPASS, data=query, headers=HEADERS, timeout=15)
+        resp.raise_for_status()
         elements = resp.json().get("elements", [])
-        return [
+        places = [
             {
                 "name": e.get("tags", {}).get("name", "Unnamed"),
                 "type": e.get("tags", {}).get(category, ""),
@@ -63,6 +127,8 @@ def get_nearby_places(lat: float | str, lon: float | str, category: str = "touri
             for e in elements
             if e.get("tags", {}).get("name")
         ]
+        _cache_set(cache_key, places)
+        return list(places)
     except Exception as e:
         logger.error(f"get_nearby_places failed: {e}")
         return []

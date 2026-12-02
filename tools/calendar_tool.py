@@ -1,46 +1,57 @@
 from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
 
 from googleapiclient.discovery import build
 
+from auth.google_auth import CALENDAR_SCOPES, get_google_credentials
+from core.config import settings
 from core.logger import logger
 
 
-def _get_creds():
-    import os
-    import sys
-    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-    from auth.google_auth import get_google_credentials
-    return get_google_credentials()
+def _resolve_tz(timezone: str | None) -> tuple[str, ZoneInfo]:
+    tz_name = (timezone or settings.default_timezone).strip()
+    return tz_name, ZoneInfo(tz_name)
 
 
 def _service():
-    return build("calendar", "v3", credentials=_get_creds())
+    creds = get_google_credentials(scopes=CALENDAR_SCOPES)
+    return build("calendar", "v3", credentials=creds)
 
 
 def create_event(
-    title: str, date: str, time: str,
-    duration_hours: int = 1, description: str = ""
+    title: str,
+    date: str,
+    time: str,
+    duration_hours: int = 1,
+    description: str = "",
+    timezone: str | None = None,
 ) -> str:
-    start = datetime.strptime(f"{date} {time}", "%Y-%m-%d %H:%M")
-    end   = start + timedelta(hours=duration_hours)
+    tz_name, tz = _resolve_tz(timezone)
+    start = datetime.strptime(f"{date} {time}", "%Y-%m-%d %H:%M").replace(tzinfo=tz)
+    end = start + timedelta(hours=duration_hours)
     event = {
-        "summary":     title,
+        "summary": title,
         "description": description,
-        "start": {"dateTime": start.isoformat(), "timeZone": "Asia/Kolkata"},
-        "end":   {"dateTime": end.isoformat(),   "timeZone": "Asia/Kolkata"},
+        "start": {"dateTime": start.isoformat(), "timeZone": tz_name},
+        "end": {"dateTime": end.isoformat(), "timeZone": tz_name},
     }
     created = _service().events().insert(calendarId="primary", body=event).execute()
-    link    = created.get("htmlLink", "N/A")
-    logger.info(f"Calendar event created: {title}")
-    return f"Event '{title}' created on {date} at {time}. Link: {link}"
+    link = created.get("htmlLink", "N/A")
+    logger.info(f"Calendar event created in timezone {tz_name}")
+    return f"Event '{title}' created on {date} at {time} ({tz_name}). Link: {link}"
 
 
-def list_events(days_ahead: int = 7) -> list:
-    now    = datetime.utcnow().isoformat() + "Z"
-    future = (datetime.utcnow() + timedelta(days=days_ahead)).isoformat() + "Z"
+def list_events(days_ahead: int = 7, timezone: str | None = None) -> list[dict]:
+    _, tz = _resolve_tz(timezone)
+    now = datetime.now(tz)
+    future = now + timedelta(days=days_ahead)
     result = _service().events().list(
-        calendarId="primary", timeMin=now, timeMax=future,
-        maxResults=10, singleEvents=True, orderBy="startTime"
+        calendarId="primary",
+        timeMin=now.isoformat(),
+        timeMax=future.isoformat(),
+        maxResults=10,
+        singleEvents=True,
+        orderBy="startTime",
     ).execute()
     return [
         {

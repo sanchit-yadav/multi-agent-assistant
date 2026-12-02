@@ -31,6 +31,8 @@ class Settings(BaseSettings):
     trusted_proxies:            str   = ""
     pending_action_ttl_minutes: int   = 15
     log_retention_days:         int   = 30
+    default_timezone:           str   = "Asia/Kolkata"
+    osm_user_agent:             str   = "MultiAgentPersonalAssistant/2.0 (https://github.com/sanchit-yadav/multi-agent-assistant)"
     groq_model:                 str   = "openai/gpt-oss-120b"
     gemini_model:               str   = "gemini-3.5-flash-lite"
     gemini_embedding_model:     str   = "gemini-embedding-2"

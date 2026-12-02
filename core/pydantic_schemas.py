@@ -37,7 +37,21 @@ class EmailSendAction(BaseModel):
 
 
 class EmailReadAction(BaseModel):
-    action: Literal["read"]
+    action:      Literal["read"]
+    max_results: int = Field(default=5, ge=1, le=20)
+    query:       str = ""
+
+
+class EmailDetailAction(BaseModel):
+    action:     Literal["get_email"]
+    message_id: str
+
+    @field_validator("message_id")
+    @classmethod
+    def message_id_not_empty(cls, v):
+        if not v.strip():
+            raise ValueError("message_id cannot be empty")
+        return v.strip()
 
 
 class CalendarCreateAction(BaseModel):
@@ -47,6 +61,14 @@ class CalendarCreateAction(BaseModel):
     time:           str
     duration_hours: int = 1
     description:    str = ""
+    timezone:       str | None = None
+
+    @field_validator("title")
+    @classmethod
+    def validate_title(cls, v):
+        if not v.strip():
+            raise ValueError("Event title cannot be empty")
+        return v.strip()
 
     @field_validator("date")
     @classmethod
@@ -72,6 +94,18 @@ class CalendarCreateAction(BaseModel):
         if v < 1 or v > 24:
             raise ValueError(f"Duration must be 1-24 hours, got: {v}")
         return v
+
+    @field_validator("timezone")
+    @classmethod
+    def validate_timezone(cls, v):
+        if v is None or not v.strip():
+            return None
+        from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+        try:
+            ZoneInfo(v.strip())
+        except ZoneInfoNotFoundError:
+            raise ValueError(f"Invalid IANA timezone: {v}")
+        return v.strip()
 
 
 class CalendarListAction(BaseModel):
@@ -133,6 +167,7 @@ class ChatRequest(BaseModel):
     message:    str
     agent_mode: Literal["auto", "collaborate", "email", "research", "calendar", "travel"] = "auto"
     session_id: str = Field(default="default", pattern=SESSION_ID_PATTERN)
+    timezone:   str | None = None
 
     @field_validator("message")
     @classmethod
@@ -143,6 +178,18 @@ class ChatRequest(BaseModel):
         if len(s) > 4000:
             raise ValueError("Message too long (max 4000 chars)")
         return s
+
+    @field_validator("timezone")
+    @classmethod
+    def timezone_valid(cls, v):
+        if v is None or not v.strip():
+            return None
+        from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+        try:
+            ZoneInfo(v.strip())
+        except ZoneInfoNotFoundError:
+            raise ValueError(f"Invalid IANA timezone: {v}")
+        return v.strip()
 
 
 class PendingActionOut(BaseModel):
