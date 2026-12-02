@@ -57,11 +57,11 @@ async def test_qdrant_store_and_search_roundtrip_in_memory(monkeypatch):
 
     try:
         await qdrant_client.ensure_collection()
-        await qdrant_client.store_memory("travel", "sess-1", "Japan cherry blossom itinerary")
-        await qdrant_client.store_memory("travel", "sess-1", "Quarterly tax report")
-        await qdrant_client.store_memory("email", "sess-1", "Japan visa receipt email")
+        await qdrant_client.store_memory("user-1", "travel", "sess-1", "Japan cherry blossom itinerary")
+        await qdrant_client.store_memory("user-1", "travel", "sess-1", "Quarterly tax report")
+        await qdrant_client.store_memory("user-1", "email", "sess-1", "Japan visa receipt email")
 
-        results = await qdrant_client.search_memory("travel", "Japan travel", limit=3)
+        results = await qdrant_client.search_memory("user-1", "travel", "Japan travel", limit=3)
         assert results == ["Japan cherry blossom itinerary"]
     finally:
         await orig_close()

@@ -142,5 +142,5 @@ async def test_run_graph_handles_unexpected_graph_exception(monkeypatch):
     monkeypatch.setattr(orchestrator, "get_graph", lambda: fake_graph)
 
     state = await orchestrator.run_graph("Hello", session_id="err-1")
-    assert "System error" in state["agent_output"]
+    assert "Request processing failed" in state["agent_output"]
     assert state["error"] == "graph crash"
