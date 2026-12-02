@@ -19,4 +19,11 @@ def set_env(monkeypatch):
     monkeypatch.setenv("GEMINI_API_KEY", "test-gemini-key")
     monkeypatch.setenv("TAVILY_API_KEY", "test-tavily-key")
     monkeypatch.setenv("APP_ENV",        "test")
+    from core import observability
+    from core.config import settings
+
+    monkeypatch.setattr(settings, "langfuse_public_key", "")
+    monkeypatch.setattr(settings, "langfuse_secret_key", "")
+    observability.reset_langfuse_client()
     yield
+    observability.reset_langfuse_client()

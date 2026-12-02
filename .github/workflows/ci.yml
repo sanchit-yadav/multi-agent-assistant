@@ -5,10 +5,44 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  workflow_dispatch:
+    inputs:
+      run_live_evals:
+        description: "Run opt-in live evals (requires repository API key secrets)"
+        required: false
+        default: "false"
 
 jobs:
   lint-and-test:
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16.8-alpine
+        env:
+          POSTGRES_USER: agent
+          POSTGRES_PASSWORD: ci_postgres_password
+          POSTGRES_DB: agentdb
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U agent -d agentdb"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+      redis:
+        image: redis:7.4-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+      qdrant:
+        image: qdrant/qdrant:v1.17.0
+        ports:
+          - 6333:6333
+
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -25,5 +59,38 @@ jobs:
       - name: Lint with Ruff
         run: uv run ruff check .
 
-      - name: Run pytest with coverage
-        run: uv run pytest --cov=core --cov=agents --cov=tools --cov=db --cov=api --cov-report=term-missing
+      - name: Wait for Qdrant readiness
+        run: |
+          for i in $(seq 1 30); do
+            if curl -sf http://localhost:6333/readyz; then
+              exit 0
+            fi
+            sleep 1
+          done
+          exit 1
+
+      - name: Run Alembic migrations against PostgreSQL
+        env:
+          GROQ_API_KEY: dummy-ci-key
+          GEMINI_API_KEY: dummy-ci-key
+          TAVILY_API_KEY: dummy-ci-key
+          DATABASE_URL: postgresql+asyncpg://agent:ci_postgres_password@localhost:5432/agentdb
+        run: uv run alembic upgrade head
+
+      - name: Run unit and service integration tests with coverage threshold
+        env:
+          INTEGRATION_TESTS: "1"
+          APP_ENV: test
+          DATABASE_URL: postgresql+asyncpg://agent:ci_postgres_password@localhost:5432/agentdb
+          REDIS_URL: redis://localhost:6379/0
+          QDRANT_URL: http://localhost:6333
+        run: uv run pytest --cov=core --cov=agents --cov=tools --cov=db --cov=api --cov-report=term-missing --cov-fail-under=80
+
+      - name: Run opt-in live evals (manual dispatch only)
+        if: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.run_live_evals == 'true' }}
+        env:
+          RUN_LIVE_EVALS: "1"
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          TAVILY_API_KEY: ${{ secrets.TAVILY_API_KEY }}
+        run: uv run pytest tests/test_evals.py -v -s
