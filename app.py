@@ -91,7 +91,7 @@ def api_delete(endpoint: str) -> dict:
         return {"error": str(e)}
 
 
-def render_streaming_chat(payload: dict, mode: str, placeholder) -> str:
+def render_streaming_chat(payload: dict, mode: str, placeholder, status_placeholder=None) -> str | None:
     step1_name = ""
     step2_name = ""
     step1_text = ""
@@ -110,9 +110,8 @@ def render_streaming_chat(payload: dict, mode: str, placeholder) -> str:
                     detail = json.loads(raw).get("detail", raw)
                 except Exception:
                     detail = raw or f"HTTP {r.status_code}"
-                err_msg = f"❌ {detail}"
-                placeholder.error(err_msg)
-                return err_msg
+                placeholder.error(f"❌ {detail}")
+                return None
 
             for line in r.iter_lines():
                 if not line or not line.startswith("data: "):
@@ -120,7 +119,18 @@ def render_streaming_chat(payload: dict, mode: str, placeholder) -> str:
                 ev = json.loads(line[6:])
                 ev_type = ev.get("type")
 
-                if ev_type == "route":
+                if ev_type == "status":
+                    if status_placeholder is not None:
+                        status_placeholder.caption(f"ℹ️ {ev.get('message', '')}")
+
+                elif ev_type == "reset":
+                    if ev.get("step", active_step) == 1:
+                        step1_text = ""
+                    else:
+                        step2_text = ""
+                    placeholder.markdown("▋")
+
+                elif ev_type == "route":
                     step1_name = ev.get("agent_name", "")
                     step2_name = ev.get("next_agent_name") or ""
                     collaborated = bool(ev.get("collaborate"))
@@ -158,9 +168,8 @@ def render_streaming_chat(payload: dict, mode: str, placeholder) -> str:
                     done_meta = ev
 
                 elif ev_type == "error":
-                    err_msg = f"❌ {ev.get('detail', 'Streaming error')}"
-                    placeholder.error(err_msg)
-                    return err_msg
+                    placeholder.error(f"❌ {ev.get('detail', 'Streaming error')}")
+                    return None
 
         provider = done_meta.get("provider", "groq")
         latency_ms = done_meta.get("latency_ms", 0)
@@ -182,9 +191,8 @@ def render_streaming_chat(payload: dict, mode: str, placeholder) -> str:
         return final_md
 
     except Exception as e:
-        err_msg = f"❌ {str(e)}"
-        placeholder.error(err_msg)
-        return err_msg
+        placeholder.error(f"❌ {str(e)}")
+        return None
 
 
 def _render_sign_in_sidebar():
@@ -288,6 +296,19 @@ with tab_chat:
 
         st.caption(f"Session: `{st.session_state.session_id}`")
         st.caption(f"Messages: `{len(st.session_state.get(f'messages_{mode}', []))}/{MAX_MESSAGES}`")
+        user_timezone = st.selectbox(
+            "Timezone",
+            [
+                "Asia/Kolkata",
+                "UTC",
+                "America/New_York",
+                "America/Los_Angeles",
+                "Europe/London",
+                "Asia/Tokyo",
+                "Australia/Sydney",
+            ],
+            index=0,
+        )
 
         if st.button("🗑️ Clear memory", use_container_width=True, disabled=not bool(st.session_state.get("auth_token"))):
             res = api_delete(f"/memory/{st.session_state.session_id}")
@@ -332,6 +353,7 @@ with tab_chat:
                 prompt = st.session_state.pop("_pending")
 
                 with st.chat_message("assistant"):
+                    status_box = st.empty()
                     placeholder = st.empty()
                     placeholder.markdown("▋")
 
@@ -340,13 +362,16 @@ with tab_chat:
                             "message":    prompt,
                             "agent_mode": mode,
                             "session_id": st.session_state.session_id,
+                            "timezone":   user_timezone,
                         },
                         mode,
                         placeholder,
+                        status_placeholder=status_box,
                     )
-                    st.session_state[session_key].append({
-                        "role": "assistant", "content": final_content
-                    })
+                    if final_content is not None:
+                        st.session_state[session_key].append({
+                            "role": "assistant", "content": final_content
+                        })
 
                 st.rerun()
 

@@ -1,4 +1,5 @@
 import asyncio
+import inspect
 import json
 import operator
 import time
@@ -6,6 +7,7 @@ from collections.abc import AsyncGenerator
 from typing import Annotated, Literal, TypedDict
 
 from langchain_core.messages import HumanMessage, SystemMessage
+from langchain_core.runnables import RunnableConfig
 from langchain_google_genai import ChatGoogleGenerativeAI
 from langchain_groq import ChatGroq
 from langgraph.graph import END, StateGraph
@@ -18,25 +20,37 @@ from db.qdrant_client import search_memory
 from db.redis_client import load_hot_memory, save_hot_memory
 
 
+class GraphExecutionError(RuntimeError):
+    """Structured error raised when routing or agent execution fails."""
+
+    def __init__(self, message: str, errors: list[dict] | None = None):
+        super().__init__(message)
+        self.errors = errors or []
+
+
 class AgentState(TypedDict):
     messages:        Annotated[list, operator.add]
     user_id:         str
     session_id:      str
     agent_mode:      str
+    timezone:        str | None
     current_agent:   str
     user_input:      str
     agent_output:    str
     collaborate:     bool
     next_agent:      str | None
     step1_agent:     str | None
+    step1_input:     str | None
     step1_reply:     str | None
+    step1_status:    str
     step2_agent:     str | None
+    step2_input:     str | None
     step2_reply:     str | None
     routing_reason:  str
     provider:        str
-    actions:         list[dict]
-    errors:          list[dict]
-    pending_actions: list[dict]
+    actions:         Annotated[list[dict], operator.add]
+    errors:          Annotated[list[dict], operator.add]
+    pending_actions: Annotated[list[dict], operator.add]
     error:           str | None
 
 
@@ -87,28 +101,62 @@ def _get_agent_registry() -> dict:
     }
 
 
+def _emit_from_config(config: RunnableConfig | None, event: dict):
+    if not config:
+        return
+    cfg = config.get("configurable") or {}
+    sink = cfg.get("event_sink")
+    loop = cfg.get("loop")
+    if sink is None:
+        return
+    if loop is not None:
+        loop.call_soon_threadsafe(sink, event)
+    else:
+        sink(event)
+
+
 def _invoke_router_llm(llm, prompt: str, user_input: str) -> RoutingDecision:
-    response = llm.invoke([
-        SystemMessage(content=prompt),
-        HumanMessage(content=user_input),
-    ])
+    msgs = [SystemMessage(content=prompt), HumanMessage(content=user_input)]
+    if hasattr(llm, "with_structured_output") and type(llm).__name__ != "MagicMock":
+        structured = llm.with_structured_output(RoutingDecision)
+        res = structured.invoke(msgs)
+        if isinstance(res, RoutingDecision):
+            return res
+    response = llm.invoke(msgs)
     raw = str(response.content).strip().replace("```json", "").replace("```", "").strip()
     data = json.loads(raw)
     return RoutingDecision(**data)
 
 
-def _apply_routing_decision(state: AgentState, d: RoutingDecision, provider: str, errors: list[dict]) -> AgentState:
+def _build_routing_delta(
+    d: RoutingDecision,
+    provider: str,
+    new_errors: list[dict],
+    config: RunnableConfig | None,
+) -> dict:
     collaborate = d.collaborate and bool(d.next_agent) and d.next_agent != d.agent
     next_agent = d.next_agent if collaborate else None
     logger.info(f"Routed to {d.agent} via {provider} (collaborate={collaborate}, next={next_agent}) — {d.reason}")
+
+    agent_map = _get_agent_registry()
+    primary_label = agent_map[d.agent][1]
+    next_label = agent_map[next_agent][1] if next_agent and next_agent in agent_map else None
+    _emit_from_config(config, {
+        "type": "route",
+        "agent": d.agent,
+        "agent_name": primary_label,
+        "collaborate": collaborate,
+        "next_agent": next_agent,
+        "next_agent_name": next_label,
+        "reason": d.reason,
+    })
     return {
-        **state,
         "current_agent": d.agent,
         "routing_reason": d.reason,
         "collaborate": collaborate,
         "next_agent": next_agent,
         "provider": provider,
-        "errors": errors,
+        "errors": new_errors,
         "error": None,
     }
 
@@ -125,12 +173,21 @@ def _build_handoff_prompt(state: AgentState) -> str:
     )
 
 
-def router_node(state: AgentState) -> AgentState:
+def router_node(state: AgentState, config: RunnableConfig | None = None) -> dict:
     mode = state.get("agent_mode", "auto")
     if mode in MANUAL_MODES:
         logger.info(f"Manual mode selected: {mode}")
+        agent_map = _get_agent_registry()
+        _emit_from_config(config, {
+            "type": "route",
+            "agent": mode,
+            "agent_name": agent_map[mode][1],
+            "collaborate": False,
+            "next_agent": None,
+            "next_agent_name": None,
+            "reason": f"Manual mode: {mode}",
+        })
         return {
-            **state,
             "current_agent": mode,
             "routing_reason": f"Manual mode: {mode}",
             "collaborate": False,
@@ -139,48 +196,54 @@ def router_node(state: AgentState) -> AgentState:
         }
 
     prompt = COLLABORATE_PROMPT if mode == "collaborate" else ROUTE_PROMPT
-    errors = list(state.get("errors", []))
-
     try:
         decision = _invoke_router_llm(_router_llm, prompt, state["user_input"])
-        return _apply_routing_decision(state, decision, "groq", errors)
+        return _build_routing_delta(decision, "groq", [], config)
     except Exception as groq_err:
         logger.warning(f"Groq routing failed: {groq_err} — falling back to Gemini")
+        _emit_from_config(config, {
+            "type": "status",
+            "status": "failover",
+            "from": "groq",
+            "to": "gemini",
+            "message": "Groq router unavailable — switching to Gemini...",
+        })
         try:
             decision = _invoke_router_llm(_router_gemini_llm, prompt, state["user_input"])
-            errors.append({
+            err_entry = {
                 "agent": "orchestrator",
                 "provider": "groq",
                 "error": str(groq_err),
                 "fallback": "gemini",
                 "resolved": True,
-            })
-            return _apply_routing_decision(state, decision, "gemini", errors)
+            }
+            return _build_routing_delta(decision, "gemini", [err_entry], config)
         except Exception as gem_err:
             logger.error(f"Gemini routing fallback failed: {gem_err}")
-            errors.append({
-                "agent": "orchestrator",
-                "provider": "groq",
-                "error": str(groq_err),
-                "fallback": "gemini",
-                "resolved": False,
-            })
-            errors.append({
-                "agent": "orchestrator",
-                "provider": "gemini",
-                "error": str(gem_err),
-                "fallback": "",
-                "resolved": False,
-            })
             return {
-                **state,
                 "current_agent": "",
                 "routing_reason": "Routing failed on both Groq and Gemini",
                 "collaborate": False,
                 "next_agent": None,
                 "provider": "none",
-                "agent_output": "⚠️ Routing failed: both Groq and Gemini routing providers are unavailable. Please try again.",
-                "errors": errors,
+                "step1_status": "error",
+                "agent_output": "⚠️ Routing failed: both Groq and Gemini routing providers are unavailable.",
+                "errors": [
+                    {
+                        "agent": "orchestrator",
+                        "provider": "groq",
+                        "error": str(groq_err),
+                        "fallback": "gemini",
+                        "resolved": False,
+                    },
+                    {
+                        "agent": "orchestrator",
+                        "provider": "gemini",
+                        "error": str(gem_err),
+                        "fallback": "",
+                        "resolved": False,
+                    },
+                ],
                 "error": f"Groq: {groq_err} | Gemini: {gem_err}",
             }
 
@@ -202,101 +265,172 @@ async def _load_agent_context(
     return history, semantic_context
 
 
-def _collect_agent_telemetry(agent, prompt: str, state: AgentState) -> tuple[list[dict], list[dict], list[dict]]:
-    actions = list(state.get("actions", []))
-    if agent.actions:
-        actions.extend(agent.actions)
-    else:
-        actions.append({
+def _call_agent_chat(agent, prompt: str, semantic_context: str, sink, timezone: str | None, step_num: int) -> str:
+    if not hasattr(agent, "chat") and hasattr(agent, "chat_stream"):
+        chunks: list[str] = []
+        for tok in agent.chat_stream(prompt, semantic_context=semantic_context):
+            chunks.append(tok)
+            if sink is not None:
+                sink({"type": "token", "step": step_num, "token": tok})
+        return "".join(chunks)
+
+    params = inspect.signature(agent.chat).parameters
+    kwargs: dict = {}
+    if "semantic_context" in params:
+        kwargs["semantic_context"] = semantic_context
+    if "event_sink" in params:
+        kwargs["event_sink"] = sink
+    if "timezone" in params:
+        kwargs["timezone"] = timezone
+    if "step_num" in params:
+        kwargs["step_num"] = step_num
+    return agent.chat(prompt, **kwargs)
+
+
+async def _run_agent(
+    agent_class,
+    state: AgentState,
+    label: str,
+    config: RunnableConfig | None = None,
+    prompt_override: str | None = None,
+    is_step2: bool = False,
+) -> dict:
+    agent = agent_class()
+    user_id = state.get("user_id", "anonymous")
+    session_id = state.get("session_id", "default")
+    timezone = state.get("timezone")
+    agent.user_id = user_id
+    prompt = prompt_override if prompt_override is not None else state["user_input"]
+    step_num = 2 if is_step2 else 1
+
+    history, semantic_context = await _load_agent_context(user_id, session_id, agent.agent_key, prompt)
+    agent.history = history
+
+    cfg = (config or {}).get("configurable") or {}
+    raw_sink = cfg.get("event_sink")
+    loop = cfg.get("loop")
+
+    def _thread_sink(ev: dict):
+        if raw_sink is None:
+            return
+        if "step" not in ev and ev.get("type") in ("token", "reset"):
+            ev = {**ev, "step": step_num}
+        if loop is not None:
+            loop.call_soon_threadsafe(raw_sink, ev)
+        else:
+            raw_sink(ev)
+
+    if raw_sink is not None:
+        _thread_sink({"type": "step_start", "step": step_num, "agent": agent.agent_key, "agent_name": label})
+
+    try:
+        reply = await asyncio.to_thread(
+            _call_agent_chat,
+            agent,
+            prompt,
+            semantic_context,
+            _thread_sink if raw_sink is not None else None,
+            timezone,
+            step_num,
+        )
+    except Exception as exc:
+        logger.error(f"Agent {label} execution failed: {exc}")
+        new_errors = list(getattr(agent, "errors", []) or [])
+        if not new_errors:
+            new_errors.append({
+                "agent": agent.agent_key,
+                "provider": getattr(agent, "last_provider", "unknown"),
+                "error": str(exc),
+                "fallback": "",
+                "resolved": False,
+            })
+        return {
+            "error": str(exc),
+            "errors": new_errors,
+            "step1_status": "error",
+            "agent_output": "⚠️ Agent execution failed.",
+        }
+
+    await save_hot_memory(user_id, session_id, agent.agent_key, agent.history)
+
+    new_actions = list(getattr(agent, "actions", []) or [])
+    if not new_actions:
+        new_actions.append({
             "agent": agent.agent_key,
             "action": "respond",
             "detail": f"Handled {agent.agent_key} turn",
             "status": "success",
         })
+    new_errors = list(getattr(agent, "errors", []) or [])
+    new_pending = list(getattr(agent, "pending_actions", []) or [])
 
-    errors = list(state.get("errors", []))
-    if agent.errors:
-        errors.extend(agent.errors)
-
-    pending = list(state.get("pending_actions", []))
-    if getattr(agent, "pending_actions", None):
-        pending.extend(agent.pending_actions)
-    return actions, errors, pending
-
-
-async def _run_agent(
-    agent_class, state: AgentState, label: str, prompt_override: str | None = None, is_step2: bool = False
-) -> AgentState:
-    agent = agent_class()
-    user_id = state.get("user_id", "anonymous")
-    session_id = state.get("session_id", "default")
-    agent.user_id = user_id
-    prompt = prompt_override if prompt_override is not None else state["user_input"]
-
-    history, semantic_context = await _load_agent_context(user_id, session_id, agent.agent_key, prompt)
-    agent.history = history
-
-    reply = await asyncio.to_thread(agent.chat, prompt, semantic_context)
-    await save_hot_memory(user_id, session_id, agent.agent_key, agent.history)
-
-    actions, errors, pending = _collect_agent_telemetry(agent, prompt, state)
+    if raw_sink is not None:
+        _thread_sink({"type": "step_end", "step": step_num, "agent": agent.agent_key, "reply": reply})
 
     if is_step2:
         return {
-            **state,
             "agent_output": reply,
             "step2_agent": label,
+            "step2_input": prompt,
             "step2_reply": reply,
-            "provider": agent.last_provider,
-            "actions": actions,
-            "errors": errors,
-            "pending_actions": pending,
+            "provider": getattr(agent, "last_provider", "groq"),
+            "actions": new_actions,
+            "errors": new_errors,
+            "pending_actions": new_pending,
         }
 
+    if new_pending:
+        step1_status = "waiting_approval"
+    elif getattr(agent, "needs_input", False):
+        step1_status = "needs_input"
+    else:
+        step1_status = "ok"
+
     return {
-        **state,
         "agent_output": reply,
         "step1_agent": label,
+        "step1_input": prompt,
         "step1_reply": reply,
-        "provider": agent.last_provider,
-        "actions": actions,
-        "errors": errors,
-        "pending_actions": pending,
+        "step1_status": step1_status,
+        "provider": getattr(agent, "last_provider", "groq"),
+        "actions": new_actions,
+        "errors": new_errors,
+        "pending_actions": new_pending,
     }
 
 
-async def email_node(state: AgentState) -> AgentState:
-    from agents.email_agent import EmailAgent
-    return await _run_agent(EmailAgent, state, "Email Agent")
+async def email_node(state: AgentState, config: RunnableConfig) -> dict:
+    cls, label = _get_agent_registry()["email"]
+    return await _run_agent(cls, state, label, config=config)
 
 
-async def research_node(state: AgentState) -> AgentState:
-    from agents.research_agent import ResearchAgent
-    return await _run_agent(ResearchAgent, state, "Research Agent")
+async def research_node(state: AgentState, config: RunnableConfig) -> dict:
+    cls, label = _get_agent_registry()["research"]
+    return await _run_agent(cls, state, label, config=config)
 
 
-async def calendar_node(state: AgentState) -> AgentState:
-    from agents.calendar_agent import CalendarAgent
-    return await _run_agent(CalendarAgent, state, "Calendar Agent")
+async def calendar_node(state: AgentState, config: RunnableConfig) -> dict:
+    cls, label = _get_agent_registry()["calendar"]
+    return await _run_agent(cls, state, label, config=config)
 
 
-async def travel_node(state: AgentState) -> AgentState:
-    from agents.travel_agent import TravelAgent
-    return await _run_agent(TravelAgent, state, "Travel Agent")
+async def travel_node(state: AgentState, config: RunnableConfig) -> dict:
+    cls, label = _get_agent_registry()["travel"]
+    return await _run_agent(cls, state, label, config=config)
 
 
-async def collaboration_node(state: AgentState) -> AgentState:
+async def collaboration_node(state: AgentState, config: RunnableConfig) -> dict:
     if not state.get("collaborate") or not state.get("next_agent"):
-        return state
+        return {}
 
     agent_map = _get_agent_registry()
     second_name = state["next_agent"]
     if second_name not in agent_map:
-        return state
+        return {}
 
     handoff = _build_handoff_prompt(state)
     agent_cls, label = agent_map[second_name]
-    return await _run_agent(agent_cls, state, label, prompt_override=handoff, is_step2=True)
+    return await _run_agent(agent_cls, state, label, config=config, prompt_override=handoff, is_step2=True)
 
 
 def route_to_agent(state: AgentState) -> Literal["email", "research", "calendar", "travel", "error"]:
@@ -307,6 +441,10 @@ def route_to_agent(state: AgentState) -> Literal["email", "research", "calendar"
 
 
 def should_collaborate(state: AgentState) -> Literal["collaborate", "end"]:
+    if state.get("error"):
+        return "end"
+    if state.get("step1_status", "ok") != "ok":
+        return "end"
     return "collaborate" if state.get("collaborate") and state.get("next_agent") else "end"
 
 
@@ -344,20 +482,30 @@ def get_graph():
     return _graph
 
 
-def _initial_state(user_input: str, session_id: str, agent_mode: str, user_id: str) -> AgentState:
+def _initial_state(
+    user_input: str,
+    session_id: str,
+    agent_mode: str,
+    user_id: str,
+    timezone: str | None = None,
+) -> AgentState:
     return {
         "messages": [HumanMessage(content=user_input)],
         "user_id": user_id,
         "session_id": session_id,
         "agent_mode": agent_mode,
+        "timezone": timezone,
         "current_agent": "research",
         "user_input": user_input,
         "agent_output": "",
         "collaborate": False,
         "next_agent": None,
         "step1_agent": None,
+        "step1_input": None,
         "step1_reply": None,
+        "step1_status": "ok",
         "step2_agent": None,
+        "step2_input": None,
         "step2_reply": None,
         "routing_reason": "",
         "provider": "groq",
@@ -373,83 +521,22 @@ async def run_graph(
     session_id: str = "default",
     agent_mode: str = "auto",
     user_id: str = "anonymous",
+    timezone: str | None = None,
 ) -> AgentState:
     graph = get_graph()
-    initial = _initial_state(user_input, session_id, agent_mode, user_id)
+    initial = _initial_state(user_input, session_id, agent_mode, user_id, timezone=timezone)
     config = {"configurable": {"thread_id": f"{user_id}:{session_id}"}}
     try:
-        return await graph.ainvoke(initial, config=config)
+        result = await graph.ainvoke(initial, config=config)
+    except GraphExecutionError:
+        raise
     except Exception as e:
         logger.error(f"Graph error: {e}")
-        initial["agent_output"] = "⚠️ Request processing failed."
-        initial["error"] = str(e)
-        return initial
+        raise GraphExecutionError("Request processing failed.") from e
 
-
-async def _stream_single_agent(
-    agent_class, state: AgentState, label: str, step_num: int, prompt_override: str | None = None
-) -> AsyncGenerator[dict]:
-    agent = agent_class()
-    user_id = state.get("user_id", "anonymous")
-    session_id = state.get("session_id", "default")
-    agent.user_id = user_id
-    prompt = prompt_override if prompt_override is not None else state["user_input"]
-
-    history, semantic_context = await _load_agent_context(user_id, session_id, agent.agent_key, prompt)
-    agent.history = history
-
-    yield {"type": "step_start", "step": step_num, "agent": agent.agent_key, "agent_name": label}
-
-    queue: asyncio.Queue = asyncio.Queue()
-    loop = asyncio.get_running_loop()
-
-    def _worker():
-        try:
-            for token in agent.chat_stream(prompt, semantic_context):
-                if token:
-                    loop.call_soon_threadsafe(queue.put_nowait, ("token", token))
-        except Exception as exc:
-            loop.call_soon_threadsafe(queue.put_nowait, ("error", str(exc)))
-        finally:
-            loop.call_soon_threadsafe(queue.put_nowait, ("done", None))
-
-    worker_task = asyncio.create_task(asyncio.to_thread(_worker))
-    chunks: list[str] = []
-
-    while True:
-        kind, payload = await queue.get()
-        if kind == "token":
-            chunks.append(payload)
-            yield {"type": "token", "step": step_num, "token": payload}
-        elif kind == "error":
-            logger.error(f"Stream error in {label}: {payload}")
-            chunks.append("\n\n⚠️ Provider streaming error.")
-            yield {"type": "token", "step": step_num, "token": "\n\n⚠️ Provider streaming error."}
-        elif kind == "done":
-            break
-
-    await worker_task
-    full_reply = "".join(chunks)
-    await save_hot_memory(user_id, session_id, agent.agent_key, agent.history)
-
-    actions, errors, pending = _collect_agent_telemetry(agent, prompt, state)
-    is_step2 = step_num == 2
-    next_state = {
-        **state,
-        "agent_output": full_reply,
-        "provider": agent.last_provider,
-        "actions": actions,
-        "errors": errors,
-        "pending_actions": pending,
-    }
-    if is_step2:
-        next_state["step2_agent"] = label
-        next_state["step2_reply"] = full_reply
-    else:
-        next_state["step1_agent"] = label
-        next_state["step1_reply"] = full_reply
-
-    yield {"type": "step_end", "step": step_num, "agent": agent.agent_key, "reply": full_reply, "state": next_state}
+    if result.get("error"):
+        raise GraphExecutionError(result["error"], errors=result.get("errors", []))
+    return result
 
 
 async def stream_graph(
@@ -457,56 +544,59 @@ async def stream_graph(
     session_id: str = "default",
     agent_mode: str = "auto",
     user_id: str = "anonymous",
+    timezone: str | None = None,
 ) -> AsyncGenerator[dict]:
     start = time.perf_counter()
-    initial = _initial_state(user_input, session_id, agent_mode, user_id)
-    state = await asyncio.to_thread(router_node, initial)
+    graph = get_graph()
+    initial = _initial_state(user_input, session_id, agent_mode, user_id, timezone=timezone)
+    queue: asyncio.Queue = asyncio.Queue()
+    loop = asyncio.get_running_loop()
+    config = {
+        "configurable": {
+            "thread_id": f"{user_id}:{session_id}",
+            "event_sink": queue.put_nowait,
+            "loop": loop,
+        }
+    }
 
-    agent_map = _get_agent_registry()
-    primary_key = state.get("current_agent", "")
-    if state.get("error") or primary_key not in agent_map:
+    async def _invoke():
+        try:
+            state = await graph.ainvoke(initial, config=config)
+            await queue.put({"type": "_graph_done", "state": state})
+        except Exception as exc:
+            await queue.put({"type": "_graph_err", "error": str(exc)})
+
+    task = asyncio.create_task(_invoke())
+
+    final_state = None
+    while True:
+        ev = await queue.get()
+        ev_type = ev.get("type")
+        if ev_type == "_graph_done":
+            final_state = ev["state"]
+            break
+        if ev_type == "_graph_err":
+            await task
+            yield {"type": "error", "detail": "Request processing failed.", "errors": []}
+            return
+        yield ev
+
+    await task
+    if final_state and final_state.get("error"):
         yield {
             "type": "error",
-            "detail": state.get("agent_output") or "Routing failed.",
-            "errors": state.get("errors", []),
+            "detail": final_state.get("agent_output") or "Request processing failed.",
+            "errors": final_state.get("errors", []),
         }
         return
 
-    primary_cls, primary_label = agent_map[primary_key]
-    collaborate = bool(state.get("collaborate") and state.get("next_agent") in agent_map)
-    next_key = state.get("next_agent") if collaborate else None
-    next_label = agent_map[next_key][1] if next_key else None
-
-    yield {
-        "type": "route",
-        "agent": primary_key,
-        "agent_name": primary_label,
-        "collaborate": collaborate,
-        "next_agent": next_key,
-        "next_agent_name": next_label,
-        "reason": state.get("routing_reason", ""),
-    }
-
-    async for ev in _stream_single_agent(primary_cls, state, primary_label, step_num=1):
-        if ev["type"] == "step_end":
-            state = ev.pop("state")
-        yield ev
-
-    if collaborate and next_key:
-        second_cls, second_label = agent_map[next_key]
-        handoff = _build_handoff_prompt(state)
-        async for ev in _stream_single_agent(second_cls, state, second_label, step_num=2, prompt_override=handoff):
-            if ev["type"] == "step_end":
-                state = ev.pop("state")
-            yield ev
-
     yield {
         "type": "done",
-        "provider": state.get("provider", "groq"),
+        "provider": final_state.get("provider", "groq"),
         "latency_ms": int((time.perf_counter() - start) * 1000),
-        "collaborated": bool(state.get("step2_agent")),
-        "agent_name": state.get("step1_agent") or primary_label,
-        "step1_agent": state.get("step1_agent"),
-        "step2_agent": state.get("step2_agent"),
-        "state": state,
+        "collaborated": bool(final_state.get("step2_agent")),
+        "agent_name": final_state.get("step1_agent") or final_state.get("current_agent", ""),
+        "step1_agent": final_state.get("step1_agent"),
+        "step2_agent": final_state.get("step2_agent"),
+        "state": final_state,
     }

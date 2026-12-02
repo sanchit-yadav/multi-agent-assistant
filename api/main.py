@@ -30,7 +30,7 @@ from core.auth import (
 from core.config import settings
 from core.guardrails import redact_pii, validate_user_input
 from core.logger import logger
-from core.orchestrator import run_graph, stream_graph
+from core.orchestrator import GraphExecutionError, run_graph, stream_graph
 from core.pydantic_schemas import (
     SESSION_ID_PATTERN,
     AuthMeResponse,
@@ -183,17 +183,19 @@ async def _persist_chat_results(
     db, user_id: str, session_id: str, clean_input: str, state: dict
 ) -> list[PendingActionOut]:
     primary_agent = state.get("current_agent", "research")
+    step1_input = state.get("step1_input") or clean_input
     step1_reply = state.get("step1_reply")
     step2_agent = state.get("step2_agent")
+    step2_input = state.get("step2_input")
     step2_reply = state.get("step2_reply")
 
     if primary_agent:
-        await save_message(db, user_id, session_id, primary_agent, "user", clean_input)
+        await save_message(db, user_id, session_id, primary_agent, "user", step1_input)
         if step1_reply:
             await save_message(db, user_id, session_id, primary_agent, "assistant", step1_reply)
     if step2_agent and step2_reply and state.get("next_agent"):
         second_key = state["next_agent"]
-        await save_message(db, user_id, session_id, second_key, "user", clean_input)
+        await save_message(db, user_id, session_id, second_key, "user", step2_input or clean_input)
         await save_message(db, user_id, session_id, second_key, "assistant", step2_reply)
 
     for act in state.get("actions", []):
@@ -251,13 +253,34 @@ async def chat(
     user_bucket, ip_bucket = rate_buckets
     await asyncio.gather(increment_rate_limit(user_bucket), increment_rate_limit(ip_bucket))
 
+    graph_kwargs: dict = {
+        "session_id": request.session_id,
+        "agent_mode": request.agent_mode,
+        "user_id": user.user_id,
+    }
+    if request.timezone is not None:
+        graph_kwargs["timezone"] = request.timezone
+
     try:
         state = await run_graph(
             clean,
-            session_id=request.session_id,
-            agent_mode=request.agent_mode,
-            user_id=user.user_id,
+            **graph_kwargs,
         )
+    except GraphExecutionError as e:
+        logger.error(f"Graph execution failed for user={user.user_id}: {e}")
+        async with AsyncSessionLocal() as err_db:
+            for err in e.errors or [{"agent": "orchestrator", "provider": "langgraph", "error": str(e), "fallback": "", "resolved": False}]:
+                await save_error_log(
+                    err_db,
+                    user.user_id,
+                    err.get("agent", "orchestrator"),
+                    err.get("provider", "langgraph"),
+                    redact_pii(err.get("error", str(e))),
+                    fallback=err.get("fallback", ""),
+                    resolved=err.get("resolved", False),
+                )
+            await err_db.commit()
+        raise HTTPException(status_code=500, detail="Internal error while processing your request.")
     except Exception as e:
         logger.error(f"Graph error for user={user.user_id}: {e}")
         async with AsyncSessionLocal() as err_db:
@@ -314,13 +337,36 @@ async def chat_stream(
     async def event_generator():
         final_state = None
         done_event = None
+        stream_kwargs: dict = {
+            "session_id": request.session_id,
+            "agent_mode": request.agent_mode,
+            "user_id": user.user_id,
+        }
+        if request.timezone is not None:
+            stream_kwargs["timezone"] = request.timezone
+
         try:
             async for event in stream_graph(
                 clean,
-                session_id=request.session_id,
-                agent_mode=request.agent_mode,
-                user_id=user.user_id,
+                **stream_kwargs,
             ):
+                if event.get("type") == "error":
+                    async with AsyncSessionLocal() as err_db:
+                        for err in event.get("errors") or [
+                            {"agent": "orchestrator", "provider": "langgraph", "error": event.get("detail", ""), "fallback": "", "resolved": False}
+                        ]:
+                            await save_error_log(
+                                err_db,
+                                user.user_id,
+                                err.get("agent", "orchestrator"),
+                                err.get("provider", "langgraph"),
+                                redact_pii(err.get("error", "")),
+                                fallback=err.get("fallback", ""),
+                                resolved=err.get("resolved", False),
+                            )
+                        await err_db.commit()
+                    yield f"data: {json.dumps({'type': 'error', 'detail': event.get('detail', 'Request processing failed.')})}\n\n"
+                    return
                 if event.get("type") == "done":
                     final_state = event.pop("state", None)
                     done_event = event
