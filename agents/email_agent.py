@@ -79,7 +79,7 @@ class EmailAgent(BaseAgent):
                 self._log_action("demo_read_emails", "Inbox read simulated")
                 return (
                     "[DEMO] Inbox read simulated. Real Gmail access is restricted to the configured owner when DEMO_MODE=false.",
-                    True,
+                    False,
                 )
             try:
                 from tools.gmail_tool import read_emails
@@ -109,7 +109,7 @@ class EmailAgent(BaseAgent):
                 self._log_action("demo_get_email_detail", "Email detail simulated")
                 return (
                     "[DEMO] Email detail simulated. Real Gmail access is restricted to the configured owner when DEMO_MODE=false.",
-                    True,
+                    False,
                 )
             try:
                 from tools.gmail_tool import get_email_detail as fetch_detail

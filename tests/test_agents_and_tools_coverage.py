@@ -47,10 +47,10 @@ def test_calendar_agent_live_and_demo_paths(monkeypatch):
         err_list, _ = agent._execute_tool_call("list_upcoming_events", {"days_ahead": 5})
     assert "Could not fetch events" in err_list
 
-    # Demo user list_upcoming_events
+    # Demo user list_upcoming_events (allows follow-up tool calls in multi-step turn)
     monkeypatch.setattr(settings, "demo_mode", True)
     demo_list, stop_demo = agent._execute_tool_call("list_upcoming_events", {"days_ahead": 7})
-    assert stop_demo is True
+    assert stop_demo is False
     assert "[DEMO]" in demo_list
 
     # Unsupported tool

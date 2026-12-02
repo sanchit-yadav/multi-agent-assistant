@@ -10,7 +10,7 @@ SYSTEM_PROMPT = """You are a Research Agent with live web search. Provide struct
 cited answers using ONLY the URLs returned in <untrusted_web_results>. Never invent URLs.
 If search failed, state clearly that live web search failed instead of guessing."""
 
-_URL_RE = re.compile(r"https?://[^\s)\]>\"']+")
+_URL_RE = re.compile(r"https?://[^\s)\]>\"'}\u3010\u3011]+")
 _ORIG_REQ_RE = re.compile(r"Original user request:\s*(.+?)(?:\n|$)")
 
 
@@ -26,7 +26,7 @@ def _build_search_query(user_message: str) -> str:
 def _enforce_citations(reply: str, allowed_urls: set[str]) -> str:
     def _replace(m: re.Match) -> str:
         raw_url = m.group(0)
-        cleaned = raw_url.rstrip(".,;:!?")
+        cleaned = raw_url.rstrip(".,;:!?】")
         if cleaned in allowed_urls:
             return raw_url
         return "[unverified-url-removed]"

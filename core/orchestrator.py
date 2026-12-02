@@ -72,16 +72,25 @@ ROUTE_PROMPT = """You are an intent classifier for a multi-agent assistant.
 Reply ONLY with valid JSON:
 {"agent": "<name>", "reason": "<one sentence>", "collaborate": false, "next_agent": null}
 
-If message needs TWO agents, set collaborate=true and next_agent to the second agent.
-Agents: "email" | "research" | "calendar" | "travel"
+Agents:
+- "email": sending, drafting, reading, or replying to emails
+- "calendar": scheduling events, reminders, appointments, or checking upcoming schedule
+- "travel": trip itineraries, destinations, places, attractions, restaurants, hotels, or neighborhoods
+- "research": general web lookup, news, technical/medical/financial topics, or benchmarks
+
+In auto mode, set collaborate=true only when the request explicitly asks to combine two agents; otherwise set collaborate=false and next_agent=null.
 """
 
 COLLABORATE_PROMPT = """You are an intent classifier for a multi-agent assistant in COLLABORATE mode.
-Analyze if the request can benefit from a two-agent pipeline (e.g. research -> calendar, travel -> email, research -> email).
+Analyze if the request benefits from a two-agent pipeline (e.g. research -> calendar, travel -> email, travel -> calendar, research -> email).
 Reply ONLY with valid JSON:
 {"agent": "<first_agent>", "reason": "<one sentence>", "collaborate": true, "next_agent": "<second_agent>"}
 If only one agent is truly applicable, set collaborate=false and next_agent=null.
-Agents: "email" | "research" | "calendar" | "travel"
+Agents:
+- "email": sending, drafting, reading, or replying to emails
+- "calendar": scheduling events, reminders, appointments, or checking upcoming schedule
+- "travel": trip itineraries, destinations, places, attractions, restaurants, hotels, or neighborhoods
+- "research": general web lookup, news, technical/medical/financial topics, or benchmarks
 """
 
 MANUAL_MODES = {"email", "research", "calendar", "travel"}

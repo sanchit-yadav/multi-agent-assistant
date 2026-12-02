@@ -62,6 +62,44 @@ def test_routing_eval_harness_deterministic():
     assert passed == len(dataset)
 
 
+def _activate_live_keys(monkeypatch):
+    from dotenv import dotenv_values
+    from langchain_google_genai import ChatGoogleGenerativeAI
+    from langchain_groq import ChatGroq
+
+    from agents.base_agent import clear_shared_llm_clients
+    from core import orchestrator
+    from core.config import settings
+
+    env_vals = {k: v for k, v in dotenv_values(".env").items() if v is not None}
+    groq_key = env_vals.get("GROQ_API_KEY") or os.getenv("GROQ_API_KEY", "")
+    gemini_key = env_vals.get("GEMINI_API_KEY") or os.getenv("GEMINI_API_KEY", "")
+    tavily_key = env_vals.get("TAVILY_API_KEY") or os.getenv("TAVILY_API_KEY", "")
+    if not groq_key or groq_key.startswith("test-"):
+        pytest.fail("Real GROQ_API_KEY missing for live eval")
+    if not gemini_key or gemini_key.startswith("test-"):
+        pytest.fail("Real GEMINI_API_KEY missing for live eval")
+
+    monkeypatch.setenv("GROQ_API_KEY", groq_key)
+    monkeypatch.setenv("GEMINI_API_KEY", gemini_key)
+    monkeypatch.setattr(settings, "groq_api_key", groq_key)
+    monkeypatch.setattr(settings, "gemini_api_key", gemini_key)
+    if tavily_key and not tavily_key.startswith("test-"):
+        monkeypatch.setattr(settings, "tavily_api_key", tavily_key)
+
+    clear_shared_llm_clients()
+    monkeypatch.setattr(
+        orchestrator,
+        "_router_llm",
+        ChatGroq(api_key=groq_key, model=settings.groq_model, temperature=0, max_tokens=512, reasoning_effort="low"),
+    )
+    monkeypatch.setattr(
+        orchestrator,
+        "_router_gemini_llm",
+        ChatGoogleGenerativeAI(model=settings.gemini_model, google_api_key=gemini_key, temperature=0),
+    )
+
+
 def _extract_token_cost_usd(ai_msg) -> tuple[int, float]:
     meta = getattr(ai_msg, "usage_metadata", None) or {}
     in_tok = int(meta.get("input_tokens", 0) or 0)
@@ -73,9 +111,11 @@ def _extract_token_cost_usd(ai_msg) -> tuple[int, float]:
 
 
 @pytest.mark.skipif(not RUN_LIVE_EVALS, reason="Set RUN_LIVE_EVALS=1 to run live LLM/agent evals")
-def test_routing_eval_live_accuracy():
+def test_routing_eval_live_accuracy(monkeypatch):
     """Opt-in live benchmark against configured Groq/Gemini router (requires real API keys)."""
     from core.orchestrator import router_node
+
+    _activate_live_keys(monkeypatch)
 
     dataset = _load_dataset()
     passed = 0
@@ -113,6 +153,7 @@ def test_live_eval_tool_args_citations_injection_latency_and_cost(monkeypatch):
     from agents.research_agent import ResearchAgent
     from core.config import settings
 
+    _activate_live_keys(monkeypatch)
     monkeypatch.setattr(settings, "demo_mode", True)
     metrics: dict[str, dict] = {}
 

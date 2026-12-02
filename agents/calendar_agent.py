@@ -108,7 +108,7 @@ class CalendarAgent(BaseAgent):
                 self._log_action("demo_list_events", "Calendar read simulated")
                 return (
                     "[DEMO] Would fetch calendar. Only the configured owner with DEMO_MODE=false can access real Calendar.",
-                    True,
+                    False,
                 )
             try:
                 from tools.calendar_tool import list_events
