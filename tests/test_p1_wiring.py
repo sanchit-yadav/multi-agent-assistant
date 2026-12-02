@@ -44,19 +44,25 @@ def test_router_auto_mode_parses_collaboration():
     assert result["next_agent"] == "calendar"
 
 
-def test_router_malformed_json_falls_back_to_research():
+def test_router_malformed_json_reports_error_when_both_fail():
     from core.orchestrator import router_node
 
     fake_resp = MagicMock(content="not valid json")
-    mock_llm = MagicMock()
-    mock_llm.invoke.return_value = fake_resp
-    with patch("core.orchestrator._router_llm", mock_llm):
+    mock_groq = MagicMock()
+    mock_groq.invoke.return_value = fake_resp
+    mock_gemini = MagicMock()
+    mock_gemini.invoke.return_value = fake_resp
+    with (
+        patch("core.orchestrator._router_llm", mock_groq),
+        patch("core.orchestrator._router_gemini_llm", mock_gemini),
+    ):
         result = router_node({"user_input": "Hello", "agent_mode": "auto", "errors": []})
 
-    assert result["current_agent"] == "research"
+    assert result["current_agent"] == ""
+    assert result["error"] is not None
     assert result["collaborate"] is False
-    assert len(result["errors"]) == 1
-    assert result["errors"][0]["agent"] == "orchestrator"
+    assert len(result["errors"]) == 2
+    assert all(e["agent"] == "orchestrator" and e["resolved"] is False for e in result["errors"])
 
 
 # ── BaseAgent fallback & error tracking ───────────────────────────────────────
