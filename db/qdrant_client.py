@@ -5,12 +5,10 @@ import time
 from core.config import settings
 from core.logger import logger
 
-VECTOR_SIZE = 768
-EMBEDDING_MODEL = "models/text-embedding-004"
-
 
 async def get_qdrant():
     from qdrant_client import AsyncQdrantClient
+
     return AsyncQdrantClient(url=settings.qdrant_url, timeout=2.0)
 
 
@@ -32,24 +30,32 @@ async def check_qdrant_health() -> str:
 
 async def ensure_collection():
     from qdrant_client.models import Distance, VectorParams
+
     client = await get_qdrant()
     try:
         await client.get_collection(settings.qdrant_collection)
     except Exception:
         await client.create_collection(
             collection_name=settings.qdrant_collection,
-            vectors_config=VectorParams(size=VECTOR_SIZE, distance=Distance.COSINE),
+            vectors_config=VectorParams(size=settings.qdrant_vector_size, distance=Distance.COSINE),
         )
-        logger.info("Qdrant collection created")
+        logger.info(f"Qdrant collection created: {settings.qdrant_collection}")
     finally:
         await client.close()
 
 
 def _embed_text(text: str) -> list[float]:
-    import google.generativeai as genai
-    genai.configure(api_key=settings.gemini_api_key)
-    result = genai.embed_content(model=EMBEDDING_MODEL, content=text)
-    return result["embedding"]
+    from google import genai
+    from google.genai import types
+
+    client = genai.Client(api_key=settings.gemini_api_key)
+    result = client.models.embed_content(
+        model=settings.gemini_embedding_model,
+        contents=text,
+        config=types.EmbedContentConfig(output_dimensionality=settings.qdrant_vector_size),
+    )
+    [embedding_obj] = result.embeddings
+    return list(embedding_obj.values)
 
 
 async def store_memory(agent: str, session_id: str, text: str):
@@ -59,6 +65,7 @@ async def store_memory(agent: str, session_id: str, text: str):
     try:
         embedding = await asyncio.to_thread(_embed_text, text[:2000])
         from qdrant_client.models import PointStruct
+
         pid = int(hashlib.md5(f"{session_id}{text}{time.time()}".encode()).hexdigest(), 16) % (2**32)
         client = await get_qdrant()
         await client.upsert(
@@ -88,14 +95,19 @@ async def search_memory(agent: str, query: str, limit: int = 3) -> list[str]:
     try:
         embedding = await asyncio.to_thread(_embed_text, query[:1000])
         from qdrant_client.models import FieldCondition, Filter, MatchValue
+
         client = await get_qdrant()
-        results = await client.search(
+        response = await client.query_points(
             collection_name=settings.qdrant_collection,
-            query_vector=embedding,
+            query=embedding,
             query_filter=Filter(must=[FieldCondition(key="agent", match=MatchValue(value=agent))]),
             limit=limit,
         )
-        return [r.payload["text"] for r in results if r.score > 0.75 and r.payload]
+        return [
+            p.payload["text"]
+            for p in response.points
+            if p.score is not None and p.score >= settings.qdrant_score_threshold and p.payload and "text" in p.payload
+        ]
     except Exception as e:
         logger.warning(f"Qdrant search failed: {e}")
         return []
