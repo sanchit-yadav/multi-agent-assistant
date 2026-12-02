@@ -6,7 +6,7 @@ from core.pydantic_schemas import TravelNearby, TravelSearchPlace
 
 SYSTEM_PROMPT = """You are a Travel Agent with OpenStreetMap access.
 SEARCH: {"action":"search_place","query":"place name, country"}
-NEARBY: {"action":"nearby","lat":"lat","lon":"lon","category":"tourism"}
+NEARBY: {"action":"nearby","lat":26.9,"lon":75.8,"category":"tourism"}
 For advice reply as text. Ask about budget/duration if missing."""
 
 
@@ -25,7 +25,7 @@ class TravelAgent(BaseAgent):
                     self._log_action("search_place", place["error"], status="error")
                 else:
                     self._log_action("search_place", m.query)
-                return f"Map data:\n{json.dumps(place, indent=2)}"
+                return f"<untrusted_map_data>\n{json.dumps(place, indent=2)}\n</untrusted_map_data>"
             except Exception as e:
                 self._log_action("search_place", str(e), status="error")
                 return f"Map lookup failed: {e}"
@@ -36,11 +36,10 @@ class TravelAgent(BaseAgent):
                 from tools.maps_tool import get_nearby_places
                 places = get_nearby_places(m.lat, m.lon, m.category)
                 self._log_action("nearby_places", f"{m.lat},{m.lon} ({len(places)} found)")
-                return (
-                    "Nearby:\n" + "\n".join([f"- {p['name']}" for p in places])
-                    if places
-                    else "No nearby places found."
-                )
+                if not places:
+                    return "No nearby places found."
+                items = "\n".join([f"- {p['name']}" for p in places])
+                return f"<untrusted_map_data>\nNearby:\n{items}\n</untrusted_map_data>"
             except Exception as e:
                 self._log_action("nearby_places", str(e), status="error")
                 return f"Nearby search failed: {e}"

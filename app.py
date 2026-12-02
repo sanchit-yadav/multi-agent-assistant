@@ -46,18 +46,45 @@ AGENT_META = {
 MAX_MESSAGES = 20
 
 
-def api_get(endpoint: str, params: dict = None) -> list | dict:
+def _auth_headers() -> dict[str, str]:
+    tok = st.session_state.get("auth_token", "")
+    return {"Authorization": f"Bearer {tok}"} if tok else {}
+
+
+def api_post(endpoint: str, payload: dict | None = None) -> dict:
     try:
-        r = httpx.get(f"{API_URL}{endpoint}", params=params or {}, timeout=30)
+        r = httpx.post(f"{API_URL}{endpoint}", json=payload or {}, headers=_auth_headers(), timeout=30)
         r.raise_for_status()
         return r.json()
+    except httpx.HTTPStatusError as e:
+        try:
+            detail = e.response.json().get("detail", str(e))
+        except Exception:
+            detail = str(e)
+        return {"error": detail}
+    except Exception as e:
+        return {"error": str(e)}
+
+
+def api_get(endpoint: str, params: dict = None, auth: bool = True) -> list | dict:
+    try:
+        headers = _auth_headers() if auth else {}
+        r = httpx.get(f"{API_URL}{endpoint}", params=params or {}, headers=headers, timeout=30)
+        r.raise_for_status()
+        return r.json()
+    except httpx.HTTPStatusError as e:
+        try:
+            detail = e.response.json().get("detail", str(e))
+        except Exception:
+            detail = str(e)
+        return {"error": detail}
     except Exception as e:
         return {"error": str(e)}
 
 
 def api_delete(endpoint: str) -> dict:
     try:
-        r = httpx.delete(f"{API_URL}{endpoint}", timeout=30)
+        r = httpx.delete(f"{API_URL}{endpoint}", headers=_auth_headers(), timeout=30)
         r.raise_for_status()
         return r.json()
     except Exception as e:
@@ -74,7 +101,9 @@ def render_streaming_chat(payload: dict, mode: str, placeholder) -> str:
     done_meta = {}
 
     try:
-        with httpx.stream("POST", f"{API_URL}/chat/stream", json=payload, timeout=90) as r:
+        with httpx.stream(
+            "POST", f"{API_URL}/chat/stream", json=payload, headers=_auth_headers(), timeout=90
+        ) as r:
             if r.status_code != 200:
                 raw = r.read().decode("utf-8", errors="ignore")
                 try:
@@ -158,6 +187,81 @@ def render_streaming_chat(payload: dict, mode: str, placeholder) -> str:
         return err_msg
 
 
+def _render_sign_in_sidebar():
+    st.markdown("### 🔐 Sign In")
+    user_info = st.session_state.get("auth_user")
+    if user_info:
+        role = "Demo Guest" if user_info.get("is_demo") else ("Owner" if user_info.get("is_owner") else "User")
+        st.success(f"Signed in as `{user_info['user_id']}` ({role})")
+        if st.button("Sign out", use_container_width=True):
+            st.session_state.pop("auth_token", None)
+            st.session_state.pop("auth_user", None)
+            for key in list(st.session_state.keys()):
+                if key.startswith("messages_"):
+                    st.session_state.pop(key, None)
+            st.rerun()
+        return
+
+    token_input = st.text_input("Access Token", type="password", placeholder="Enter your personal access token")
+    if st.button("Sign in with token", use_container_width=True):
+        if not token_input.strip():
+            st.error("Please enter an access token.")
+        else:
+            st.session_state["auth_token"] = token_input.strip()
+            me = api_get("/auth/me", auth=True)
+            if isinstance(me, dict) and "user_id" in me:
+                st.session_state["auth_user"] = me
+                st.rerun()
+            else:
+                st.session_state.pop("auth_token", None)
+                st.error(me.get("error", "Invalid access token."))
+
+    if st.button("Continue as Demo Guest", use_container_width=True):
+        demo = api_post("/auth/demo")
+        if isinstance(demo, dict) and "token" in demo:
+            st.session_state["auth_token"] = demo["token"]
+            st.session_state["auth_user"] = {
+                "user_id": demo["user_id"],
+                "is_owner": False,
+                "is_demo": True,
+            }
+            st.rerun()
+        else:
+            st.error(demo.get("error", "Public demo unavailable."))
+
+
+def _render_pending_approvals():
+    if not st.session_state.get("auth_token"):
+        return
+    pending = api_get("/approvals", {"status": "pending", "limit": 20})
+    if not isinstance(pending, list) or not pending:
+        return
+
+    st.markdown("### ⏳ Pending Approvals")
+    for item in pending:
+        with st.container(border=True):
+            st.markdown(f"**{item['agent'].title()} — {item['action_type']}** (`{item['id'][:8]}`)")
+            st.text(item["preview"])
+            st.caption(f"Expires: {item.get('expires_at', '')[:19].replace('T', ' ')} UTC")
+            c_app, c_can = st.columns(2)
+            with c_app:
+                if st.button("✅ Approve", key=f"approve_{item['id']}", use_container_width=True):
+                    res = api_post(f"/approvals/{item['id']}/approve")
+                    if "error" in res:
+                        st.error(res["error"])
+                    else:
+                        st.success(res.get("result_text") or "Approved and executed.")
+                    st.rerun()
+            with c_can:
+                if st.button("❌ Cancel", key=f"cancel_{item['id']}", use_container_width=True):
+                    res = api_post(f"/approvals/{item['id']}/cancel")
+                    if "error" in res:
+                        st.error(res["error"])
+                    else:
+                        st.info("Action cancelled.")
+                    st.rerun()
+
+
 tab_chat, tab_logs = st.tabs(["💬  Chat", "📊  Logs Dashboard"])
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -167,6 +271,8 @@ with tab_chat:
     col_side, col_main = st.columns([1, 3])
 
     with col_side:
+        _render_sign_in_sidebar()
+        st.markdown("---")
         st.markdown("### 🤖 Agents")
         mode = st.radio(
             "Agent",
@@ -183,15 +289,17 @@ with tab_chat:
         st.caption(f"Session: `{st.session_state.session_id}`")
         st.caption(f"Messages: `{len(st.session_state.get(f'messages_{mode}', []))}/{MAX_MESSAGES}`")
 
-        if st.button("🗑️ Clear memory", use_container_width=True):
-            api_delete(f"/memory/{st.session_state.session_id}")
+        if st.button("🗑️ Clear memory", use_container_width=True, disabled=not bool(st.session_state.get("auth_token"))):
+            res = api_delete(f"/memory/{st.session_state.session_id}")
+            if isinstance(res, dict) and res.get("partial_failure"):
+                st.warning(f"Partial clear failure: {res.get('errors')}")
             for key in list(st.session_state.keys()):
                 if key.startswith("messages_"):
                     st.session_state[key] = []
             st.rerun()
 
         st.markdown("---")
-        st.caption("FastAPI backend: healthy ✅" if not api_get("/health").get("error") else "FastAPI: unreachable ❌")
+        st.caption("FastAPI backend: healthy ✅" if not api_get("/health", auth=False).get("error") else "FastAPI: unreachable ❌")
 
     with col_main:
         meta = AGENT_META[mode]
@@ -202,40 +310,45 @@ with tab_chat:
             st.caption("LangGraph routes to the best agent automatically.")
         st.markdown("---")
 
-        session_key = f"messages_{mode}"
-        if session_key not in st.session_state:
-            st.session_state[session_key] = []
+        if not st.session_state.get("auth_token"):
+            st.info("Please sign in with an access token or continue as a Demo Guest in the sidebar to start chatting.")
+        else:
+            session_key = f"messages_{mode}"
+            if session_key not in st.session_state:
+                st.session_state[session_key] = []
 
-        for msg in st.session_state[session_key]:
-            with st.chat_message(msg["role"]):
-                st.markdown(msg["content"])
+            for msg in st.session_state[session_key]:
+                with st.chat_message(msg["role"]):
+                    st.markdown(msg["content"])
 
-        if prompt := st.chat_input("Type your message..."):
-            st.session_state[session_key].append({"role": "user", "content": prompt})
-            st.session_state["_pending"] = prompt
-            st.rerun()
+            _render_pending_approvals()
 
-        if st.session_state.get("_pending"):
-            prompt = st.session_state.pop("_pending")
+            if prompt := st.chat_input("Type your message..."):
+                st.session_state[session_key].append({"role": "user", "content": prompt})
+                st.session_state["_pending"] = prompt
+                st.rerun()
 
-            with st.chat_message("assistant"):
-                placeholder = st.empty()
-                placeholder.markdown("▋")
+            if st.session_state.get("_pending"):
+                prompt = st.session_state.pop("_pending")
 
-                final_content = render_streaming_chat(
-                    {
-                        "message":    prompt,
-                        "agent_mode": mode,
-                        "session_id": st.session_state.session_id,
-                    },
-                    mode,
-                    placeholder,
-                )
-                st.session_state[session_key].append({
-                    "role": "assistant", "content": final_content
-                })
+                with st.chat_message("assistant"):
+                    placeholder = st.empty()
+                    placeholder.markdown("▋")
 
-            st.rerun()
+                    final_content = render_streaming_chat(
+                        {
+                            "message":    prompt,
+                            "agent_mode": mode,
+                            "session_id": st.session_state.session_id,
+                        },
+                        mode,
+                        placeholder,
+                    )
+                    st.session_state[session_key].append({
+                        "role": "assistant", "content": final_content
+                    })
+
+                st.rerun()
 
 # ══════════════════════════════════════════════════════════════════════════════
 # LOGS DASHBOARD TAB
@@ -248,7 +361,7 @@ with tab_logs:
         if st.button("🔄 Refresh"):
             st.rerun()
 
-    health = api_get("/health")
+    health = api_get("/health", auth=False)
     if isinstance(health, dict) and not health.get("error"):
         services = health.get("services", {})
         c1, c2, c3, c4 = st.columns(4)
@@ -267,37 +380,39 @@ with tab_logs:
                 </div>""", unsafe_allow_html=True)
 
     st.markdown("---")
-
-    st.markdown("#### 📋 Action Log")
-    agent_filter = st.selectbox(
-        "Filter", ["all", "email", "research", "calendar", "travel"],
-        label_visibility="collapsed"
-    )
-    logs = api_get("/logs/actions", {"agent": agent_filter, "limit": 50})
-    if isinstance(logs, list) and logs:
-        df = pd.DataFrame(logs)
-        df["timestamp"] = df["timestamp"].str[:16].str.replace("T", " ")
-        df["detail"] = df["detail"].str[:80]
-
-        def highlight(row):
-            return ["background-color: #fff5f5"] * len(row) if row.get("status") == "error" else [""] * len(row)
-
-        st.dataframe(df.style.apply(highlight, axis=1), use_container_width=True, hide_index=True)
+    if not st.session_state.get("auth_token"):
+        st.info("Sign in via the Chat sidebar to view your scoped action and error logs.")
     else:
-        st.info("No action logs yet.")
+        st.markdown("#### 📋 Your Action Log")
+        agent_filter = st.selectbox(
+            "Filter", ["all", "email", "research", "calendar", "travel"],
+            label_visibility="collapsed"
+        )
+        logs = api_get("/logs/actions", {"agent": agent_filter, "limit": 50})
+        if isinstance(logs, list) and logs:
+            df = pd.DataFrame(logs)
+            df["timestamp"] = df["timestamp"].str[:16].str.replace("T", " ")
+            df["detail"] = df["detail"].str[:80]
 
-    st.markdown("---")
-    st.markdown("#### 🛡️ Error & Fallback Log")
-    errors = api_get("/logs/errors", {"limit": 30})
-    if isinstance(errors, list) and errors:
-        df_err = pd.DataFrame(errors)
-        df_err["timestamp"] = df_err["timestamp"].str[:16].str.replace("T", " ")
-        df_err["error"] = df_err["error"].str[:70]
-        st.dataframe(df_err, use_container_width=True, hide_index=True)
-        unresolved = sum(1 for e in errors if not e.get("resolved"))
-        if unresolved == 0:
-            st.success(f"✅ All {len(errors)} errors auto-resolved via fallback.")
+            def highlight(row):
+                return ["background-color: #fff5f5"] * len(row) if row.get("status") == "error" else [""] * len(row)
+
+            st.dataframe(df.style.apply(highlight, axis=1), use_container_width=True, hide_index=True)
         else:
-            st.warning(f"⚠️ {unresolved} error(s) unresolved.")
-    else:
-        st.success("✅ No errors logged.")
+            st.info("No action logs yet.")
+
+        st.markdown("---")
+        st.markdown("#### 🛡️ Your Error & Fallback Log")
+        errors = api_get("/logs/errors", {"limit": 30})
+        if isinstance(errors, list) and errors:
+            df_err = pd.DataFrame(errors)
+            df_err["timestamp"] = df_err["timestamp"].str[:16].str.replace("T", " ")
+            df_err["error"] = df_err["error"].str[:70]
+            st.dataframe(df_err, use_container_width=True, hide_index=True)
+            unresolved = sum(1 for e in errors if not e.get("resolved"))
+            if unresolved == 0:
+                st.success(f"✅ All {len(errors)} errors auto-resolved via fallback.")
+            else:
+                st.warning(f"⚠️ {unresolved} error(s) unresolved.")
+        else:
+            st.success("✅ No errors logged.")
