@@ -8,11 +8,23 @@ from core.config import settings
 from core.logger import logger
 
 _redis = None
+_redis_key: tuple[str, int] | None = None
 _redis_warned = False
 _redis_retry_after = 0.0
-_fallback_lock = asyncio.Lock()
+_fallback_locks: dict[int, asyncio.Lock] = {}
 _fallback_memory: dict[str, tuple[float, list]] = {}
 _fallback_rl: dict[str, tuple[float, int]] = {}
+
+
+def _get_fallback_lock() -> asyncio.Lock:
+    loop_id = id(asyncio.get_running_loop())
+    lock = _fallback_locks.get(loop_id)
+    if lock is None:
+        if len(_fallback_locks) > 64:
+            _fallback_locks.clear()
+        lock = asyncio.Lock()
+        _fallback_locks[loop_id] = lock
+    return lock
 
 MEMORY_TTL = 3600
 CACHE_TTL = 300
@@ -32,10 +44,12 @@ return current
 
 
 async def get_redis():
-    global _redis
+    global _redis, _redis_key
     if time.monotonic() < _redis_retry_after:
         raise ConnectionError("Redis in fallback cooldown")
-    if _redis is None:
+    loop_id = id(asyncio.get_running_loop())
+    target_key = (settings.redis_url, loop_id)
+    if _redis is None or _redis_key != target_key:
         _redis = aioredis.from_url(
             settings.redis_url,
             encoding="utf-8",
@@ -43,6 +57,7 @@ async def get_redis():
             socket_connect_timeout=1.0,
             socket_timeout=1.0,
         )
+        _redis_key = target_key
     return _redis
 
 
@@ -60,8 +75,23 @@ def _evict_expired(store: dict, now: float):
         store.pop(k, None)
     if len(store) > MAX_FALLBACK_KEYS:
         overflow = len(store) - MAX_FALLBACK_KEYS
-        for k in list(store.keys())[:overflow]:
+        oldest = sorted(store.items(), key=lambda item: item[1][0])[:overflow]
+        for k, _ in oldest:
             store.pop(k, None)
+
+
+async def close_redis():
+    global _redis, _redis_key
+    if _redis is not None:
+        client = _redis
+        key = _redis_key
+        _redis = None
+        _redis_key = None
+        if key and key[1] == id(asyncio.get_running_loop()):
+            try:
+                await asyncio.wait_for(client.aclose(), timeout=1.0)
+            except Exception:
+                pass
 
 
 async def check_redis_health() -> str:
@@ -81,7 +111,7 @@ async def save_hot_memory(user_id: str, session_id: str, agent: str, history: li
         await r.setex(key, MEMORY_TTL, json.dumps(trimmed))
     except Exception as e:
         _log_redis_fallback(e)
-        async with _fallback_lock:
+        async with _get_fallback_lock():
             now = time.time()
             _evict_expired(_fallback_memory, now)
             _fallback_memory[key] = (now + MEMORY_TTL, trimmed)
@@ -95,7 +125,7 @@ async def load_hot_memory(user_id: str, session_id: str, agent: str) -> list:
         return json.loads(raw) if raw else []
     except Exception as e:
         _log_redis_fallback(e)
-        async with _fallback_lock:
+        async with _get_fallback_lock():
             entry = _fallback_memory.get(key)
             if not entry:
                 return []
@@ -109,7 +139,7 @@ async def load_hot_memory(user_id: str, session_id: str, agent: str) -> list:
 async def clear_hot_memory(user_id: str, session_id: str) -> int:
     prefix = f"memory:{user_id}:{session_id}:"
     deleted = 0
-    async with _fallback_lock:
+    async with _get_fallback_lock():
         for k in [key for key in _fallback_memory if key.startswith(prefix)]:
             _fallback_memory.pop(k, None)
             deleted += 1
@@ -133,7 +163,7 @@ async def get_rate_limit_count(bucket_key: str) -> int:
         return int(count) if count else 0
     except Exception as e:
         _log_redis_fallback(e)
-        async with _fallback_lock:
+        async with _get_fallback_lock():
             entry = _fallback_rl.get(key)
             if not entry:
                 return 0
@@ -152,7 +182,7 @@ async def increment_rate_limit(bucket_key: str, window: int = 3600) -> int:
         return int(result)
     except Exception as e:
         _log_redis_fallback(e)
-        async with _fallback_lock:
+        async with _get_fallback_lock():
             now = time.time()
             _evict_expired(_fallback_rl, now)
             entry = _fallback_rl.get(key)

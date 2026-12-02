@@ -138,6 +138,20 @@ async def init_db():
     logger.info("Database tables initialised")
 
 
+async def close_db():
+    await engine.dispose()
+
+
+async def check_postgres_health() -> str:
+    try:
+        async with engine.connect() as conn:
+            await conn.execute(text("SELECT 1"))
+        return "ok"
+    except Exception as e:
+        logger.warning(f"Postgres health check failed: {e}")
+        return f"error: {str(e)[:40]}"
+
+
 async def get_db():
     async with AsyncSessionLocal() as session:
         try:
@@ -254,16 +268,52 @@ async def create_pending_action(
 
 
 async def list_pending_actions(
-    db: AsyncSession, user_id: str, status_filter: str | None = None, limit: int = 50
+    db: AsyncSession, user_id: str, status_filter: str | None = None, limit: int = 50, offset: int = 0
 ) -> list[PendingAction]:
     q = (
         select(PendingAction)
         .where(PendingAction.user_id == user_id)
         .order_by(desc(PendingAction.created_at))
+        .offset(max(0, offset))
         .limit(limit)
     )
     if status_filter:
         q = q.where(PendingAction.status == status_filter)
+    return list((await db.execute(q)).scalars().all())
+
+
+async def list_action_logs(
+    db: AsyncSession,
+    user_id: str,
+    agent: str | None = None,
+    limit: int = 50,
+    offset: int = 0,
+) -> list[ActionLog]:
+    q = (
+        select(ActionLog)
+        .where(ActionLog.user_id == user_id)
+        .order_by(desc(ActionLog.created_at), desc(ActionLog.id))
+        .offset(max(0, offset))
+        .limit(limit)
+    )
+    if agent and agent != "all":
+        q = q.where(ActionLog.agent == agent)
+    return list((await db.execute(q)).scalars().all())
+
+
+async def list_error_logs(
+    db: AsyncSession,
+    user_id: str,
+    limit: int = 50,
+    offset: int = 0,
+) -> list[ErrorLog]:
+    q = (
+        select(ErrorLog)
+        .where(ErrorLog.user_id == user_id)
+        .order_by(desc(ErrorLog.created_at), desc(ErrorLog.id))
+        .offset(max(0, offset))
+        .limit(limit)
+    )
     return list((await db.execute(q)).scalars().all())
 
 
