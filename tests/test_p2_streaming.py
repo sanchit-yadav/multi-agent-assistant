@@ -6,32 +6,53 @@ from fastapi.testclient import TestClient
 
 
 def test_base_agent_chat_stream_streams_text_in_single_call():
+    from langchain_core.messages import AIMessageChunk
+
     from agents.base_agent import BaseAgent
 
     agent = BaseAgent()
-    agent._call_llm = MagicMock(side_effect=AssertionError("_call_llm should not be called for text stream"))
-    agent._stream_llm = MagicMock(return_value=iter(["Hello ", "world", "!"]))
+    agent._invoke_model = MagicMock(side_effect=AssertionError("_invoke_model should not be called for text stream"))
+    agent._groq = MagicMock()
+    agent._groq.stream.return_value = iter([
+        AIMessageChunk(content="Hello "),
+        AIMessageChunk(content="world"),
+        AIMessageChunk(content="!"),
+    ])
 
     tokens = list(agent.chat_stream("Say hello"))
 
     assert tokens == ["Hello ", "world", "!"]
-    agent._stream_llm.assert_called_once()
+    agent._groq.stream.assert_called_once()
     assert agent.history[-1] == {"role": "assistant", "content": "Hello world!"}
 
 
 def test_email_agent_chat_stream_buffers_json_and_executes_action(monkeypatch):
+    from langchain_core.messages import AIMessageChunk
+
     from agents.email_agent import EmailAgent
     from core.config import settings
 
     monkeypatch.setattr(settings, "demo_mode", True)
     agent = EmailAgent()
-    payload = json.dumps({
-        "action": "send",
+    payload_args = json.dumps({
         "to": "bob@example.com",
         "subject": "Update",
         "body": "Hi Bob",
     })
-    agent._stream_llm = MagicMock(return_value=iter([payload[:15], payload[15:]]))
+    tool_chunks = [
+        AIMessageChunk(
+            content="",
+            tool_call_chunks=[{"name": "propose_send_email", "args": payload_args[:15], "id": "tc-1", "index": 0}],
+        ),
+        AIMessageChunk(
+            content="",
+            tool_call_chunks=[{"name": "", "args": payload_args[15:], "id": None, "index": 0}],
+        ),
+    ]
+    final_chunks = [AIMessageChunk(content="[DEMO] Pending approval required before sending.")]
+    agent._groq = MagicMock()
+    agent._groq.bind_tools.return_value = agent._groq
+    agent._groq.stream.side_effect = [iter(tool_chunks), iter(final_chunks)]
 
     tokens = list(agent.chat_stream("Send email to bob@example.com"))
 

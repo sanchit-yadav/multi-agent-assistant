@@ -88,23 +88,33 @@ def test_base_agent_groq_fallback_to_gemini_logs_error():
 
 
 def test_email_agent_demo_action_logged(monkeypatch):
+    from langchain_core.messages import AIMessage
+
     from agents.email_agent import EmailAgent
     from core.config import settings
 
     monkeypatch.setattr(settings, "demo_mode", True)
     agent = EmailAgent()
     agent._groq = MagicMock()
-    agent._groq.invoke.return_value = MagicMock(
-        content=json.dumps({
-            "action": "send",
-            "to": "alice@example.com",
-            "subject": "Hello",
-            "body": "Test",
-        })
-    )
+    agent._groq.bind_tools.return_value = agent._groq
+    agent._groq.invoke.side_effect = [
+        AIMessage(
+            content="",
+            tool_calls=[
+                {
+                    "name": "propose_send_email",
+                    "args": {"to": "alice@example.com", "subject": "Hello", "body": "Test"},
+                    "id": "call-1",
+                    "type": "tool_call",
+                }
+            ],
+        ),
+        AIMessage(content="Pending approval created for sending email to alice@example.com."),
+    ]
 
     reply = agent.chat("Send an email to alice@example.com")
-    assert "[DEMO]" in reply
+    assert "approval" in reply.lower()
+    assert len(agent.pending_actions) == 1
     assert len(agent.actions) == 1
     assert agent.actions[0]["action"] == "demo_send_email"
 

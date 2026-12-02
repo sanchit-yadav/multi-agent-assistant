@@ -130,11 +130,8 @@ async def test_router_dual_failure_returns_explicit_error_without_guessing_agent
         assert all(err["resolved"] is False for err in routed["errors"])
 
         orchestrator._graph = None
-        state = await orchestrator.run_graph("Send an email", session_id="fail-router", agent_mode="auto")
-
-    assert state["error"] is not None
-    assert state["step1_agent"] is None
-    assert "unavailable" in state["agent_output"].lower() or "routing failed" in state["agent_output"].lower()
+        with pytest.raises(orchestrator.GraphExecutionError, match="Groq down"):
+            await orchestrator.run_graph("Send an email", session_id="fail-router", agent_mode="auto")
 
     with (
         patch.object(orchestrator, "_router_llm", mock_groq),

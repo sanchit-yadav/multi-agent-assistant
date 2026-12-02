@@ -141,6 +141,5 @@ async def test_run_graph_handles_unexpected_graph_exception(monkeypatch):
     fake_graph.ainvoke = AsyncMock(side_effect=RuntimeError("graph crash"))
     monkeypatch.setattr(orchestrator, "get_graph", lambda: fake_graph)
 
-    state = await orchestrator.run_graph("Hello", session_id="err-1")
-    assert "Request processing failed" in state["agent_output"]
-    assert state["error"] == "graph crash"
+    with pytest.raises(orchestrator.GraphExecutionError, match="Request processing failed"):
+        await orchestrator.run_graph("Hello", session_id="err-1")
