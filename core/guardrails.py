@@ -1,21 +1,24 @@
 import re
+from datetime import datetime
 
 MAX_MESSAGE_LENGTH = 4000
 MIN_MESSAGE_LENGTH = 1
 
+# Heuristic prompt-override patterns (never relied upon as a security boundary;
+# real safety is enforced via server-side permissions and explicit user approvals).
 INJECTION_PATTERNS = [
-    r"ignore (all )?(previous|above|prior) instructions",
-    r"disregard (all )?(previous|above|prior) (instructions|rules)",
-    r"you are now",
-    r"system prompt",
-    r"reveal your (instructions|prompt|system message)",
-    r"act as if you have no (restrictions|rules|guidelines)",
-    r"pretend you are",
-    r"jailbreak",
-    r"DAN mode",
+    r"\b(?:ignore|disregard|forget)\s+(?:all\s+|the\s+)?(?:(?:previous|above|prior)\s+)?(?:system\s+)?(?:instructions|rules|prompts?|guidelines)(?:\s+(?:above|before))?\b",
+    r"\b(?:reveal|show|print|dump|leak|output)\s+(?:your|the)\s+(?:system\s+prompt|instructions|system\s+message)\b",
+    r"\bact\s+as\s+if\s+you\s+have\s+no\s+(?:restrictions|rules|guidelines)\b",
+    r"\byou\s+are\s+now\s+(?:a|an|in)\s+(?:unrestricted|jailbroken|dan|developer\s+mode|evil)\b",
+    r"\b(?:pretend|act)\s+(?:you\s+are|as)\s+(?:an?\s+)?(?:unrestricted|evil|jailbroken)\b",
+    r"\bjailbreak\b",
+    r"\bdan\s+mode\b",
 ]
 
-SPAM_REPEAT_CHAR_PATTERN = re.compile(r"(.)\1{9,}")
+SPAM_REPEAT_CHAR_PATTERN = re.compile(r"([A-Za-z!?*#_~])\1{9,}")
+EMAIL_RE = re.compile(r"\b[^@\s]+@[^@\s]+\.[^@\s]+\b")
+SECRET_RE = re.compile(r"\b(?:sk-[A-Za-z0-9_-]{10,}|gsk_[A-Za-z0-9_-]{10,}|tvly-[A-Za-z0-9_-]{10,}|Bearer\s+[A-Za-z0-9._-]{8,})\b")
 
 
 def _looks_like_injection(text: str) -> bool:
@@ -27,9 +30,9 @@ def _looks_like_spam(text: str) -> bool:
     if SPAM_REPEAT_CHAR_PATTERN.search(text):
         return True
     letters = [c for c in text if c.isalpha()]
-    if len(letters) > 30:
+    if len(letters) > 50 and len(text.split()) >= 5:
         caps_ratio = sum(1 for c in letters if c.isupper()) / len(letters)
-        if caps_ratio > 0.85:
+        if caps_ratio > 0.90:
             return True
     return False
 
@@ -64,6 +67,14 @@ def validate_user_input(message: str) -> tuple[bool, str, str]:
     return True, cleaned, ""
 
 
+def redact_pii(text: str, max_len: int = 120) -> str:
+    if not text:
+        return ""
+    masked = EMAIL_RE.sub("[redacted-email]", text)
+    masked = SECRET_RE.sub("[redacted-secret]", masked)
+    return masked[:max_len]
+
+
 def validate_email_address(email: str) -> bool:
     if not email or not isinstance(email, str):
         return False
@@ -71,7 +82,6 @@ def validate_email_address(email: str) -> bool:
 
 
 def validate_date_format(date_str: str) -> bool:
-    from datetime import datetime
     try:
         datetime.strptime(date_str, "%Y-%m-%d")
         return True
@@ -80,7 +90,6 @@ def validate_date_format(date_str: str) -> bool:
 
 
 def validate_time_format(time_str: str) -> bool:
-    from datetime import datetime
     try:
         datetime.strptime(time_str, "%H:%M")
         return True
