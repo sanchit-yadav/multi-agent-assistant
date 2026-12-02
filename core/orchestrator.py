@@ -6,6 +6,7 @@ from collections.abc import AsyncGenerator
 from typing import Annotated, Literal, TypedDict
 
 from langchain_core.messages import HumanMessage, SystemMessage
+from langchain_google_genai import ChatGoogleGenerativeAI
 from langchain_groq import ChatGroq
 from langgraph.graph import END, StateGraph
 
@@ -44,6 +45,12 @@ _router_llm = ChatGroq(
     max_tokens=150,
 )
 
+_router_gemini_llm = ChatGoogleGenerativeAI(
+    model=settings.gemini_model,
+    google_api_key=settings.gemini_api_key,
+    temperature=0.1,
+)
+
 ROUTE_PROMPT = """You are an intent classifier for a multi-agent assistant.
 Reply ONLY with valid JSON:
 {"agent": "<name>", "reason": "<one sentence>", "collaborate": false, "next_agent": null}
@@ -77,6 +84,32 @@ def _get_agent_registry() -> dict:
     }
 
 
+def _invoke_router_llm(llm, prompt: str, user_input: str) -> RoutingDecision:
+    response = llm.invoke([
+        SystemMessage(content=prompt),
+        HumanMessage(content=user_input),
+    ])
+    raw = str(response.content).strip().replace("```json", "").replace("```", "").strip()
+    data = json.loads(raw)
+    return RoutingDecision(**data)
+
+
+def _apply_routing_decision(state: AgentState, d: RoutingDecision, provider: str, errors: list[dict]) -> AgentState:
+    collaborate = d.collaborate and bool(d.next_agent) and d.next_agent != d.agent
+    next_agent = d.next_agent if collaborate else None
+    logger.info(f"Routed to {d.agent} via {provider} (collaborate={collaborate}, next={next_agent}) — {d.reason}")
+    return {
+        **state,
+        "current_agent": d.agent,
+        "routing_reason": d.reason,
+        "collaborate": collaborate,
+        "next_agent": next_agent,
+        "provider": provider,
+        "errors": errors,
+        "error": None,
+    }
+
+
 def router_node(state: AgentState) -> AgentState:
     mode = state.get("agent_mode", "auto")
     if mode in MANUAL_MODES:
@@ -87,46 +120,54 @@ def router_node(state: AgentState) -> AgentState:
             "routing_reason": f"Manual mode: {mode}",
             "collaborate": False,
             "next_agent": None,
+            "error": None,
         }
 
     prompt = COLLABORATE_PROMPT if mode == "collaborate" else ROUTE_PROMPT
+    errors = list(state.get("errors", []))
+
     try:
-        response = _router_llm.invoke([
-            SystemMessage(content=prompt),
-            HumanMessage(content=state["user_input"]),
-        ])
-        raw = response.content.strip().replace("```json", "").replace("```", "").strip()
-        data = json.loads(raw)
-        d = RoutingDecision(**data)
-        collaborate = d.collaborate and bool(d.next_agent) and d.next_agent != d.agent
-        next_agent = d.next_agent if collaborate else None
-        logger.info(f"Routed to {d.agent} (collaborate={collaborate}, next={next_agent}) — {d.reason}")
-        return {
-            **state,
-            "current_agent": d.agent,
-            "routing_reason": d.reason,
-            "collaborate": collaborate,
-            "next_agent": next_agent,
-        }
-    except Exception as e:
-        logger.warning(f"Routing failed: {e}")
-        errors = list(state.get("errors", []))
-        errors.append({
-            "agent": "orchestrator",
-            "provider": "groq",
-            "error": str(e),
-            "fallback": "research-default",
-            "resolved": True,
-        })
-        return {
-            **state,
-            "current_agent": "research",
-            "routing_reason": "Routing error — defaulting to research",
-            "collaborate": False,
-            "next_agent": None,
-            "errors": errors,
-            "error": str(e),
-        }
+        decision = _invoke_router_llm(_router_llm, prompt, state["user_input"])
+        return _apply_routing_decision(state, decision, "groq", errors)
+    except Exception as groq_err:
+        logger.warning(f"Groq routing failed: {groq_err} — falling back to Gemini")
+        try:
+            decision = _invoke_router_llm(_router_gemini_llm, prompt, state["user_input"])
+            errors.append({
+                "agent": "orchestrator",
+                "provider": "groq",
+                "error": str(groq_err),
+                "fallback": "gemini",
+                "resolved": True,
+            })
+            return _apply_routing_decision(state, decision, "gemini", errors)
+        except Exception as gem_err:
+            logger.error(f"Gemini routing fallback failed: {gem_err}")
+            errors.append({
+                "agent": "orchestrator",
+                "provider": "groq",
+                "error": str(groq_err),
+                "fallback": "gemini",
+                "resolved": False,
+            })
+            errors.append({
+                "agent": "orchestrator",
+                "provider": "gemini",
+                "error": str(gem_err),
+                "fallback": "",
+                "resolved": False,
+            })
+            return {
+                **state,
+                "current_agent": "",
+                "routing_reason": "Routing failed on both Groq and Gemini",
+                "collaborate": False,
+                "next_agent": None,
+                "provider": "none",
+                "agent_output": "⚠️ Routing failed: both Groq and Gemini routing providers are unavailable. Please try again.",
+                "errors": errors,
+                "error": f"Groq: {groq_err} | Gemini: {gem_err}",
+            }
 
 
 async def _load_agent_context(session_id: str, agent_key: str, query: str) -> tuple[list[dict], str]:
@@ -236,9 +277,11 @@ async def collaboration_node(state: AgentState) -> AgentState:
     return await _run_agent(agent_cls, state, label, prompt_override=handoff, is_step2=True)
 
 
-def route_to_agent(state: AgentState) -> Literal["email", "research", "calendar", "travel"]:
-    agent = state.get("current_agent", "research")
-    return agent if agent in MANUAL_MODES else "research"
+def route_to_agent(state: AgentState) -> Literal["email", "research", "calendar", "travel", "error"]:
+    if state.get("error"):
+        return "error"
+    agent = state.get("current_agent", "")
+    return agent if agent in MANUAL_MODES else "error"
 
 
 def should_collaborate(state: AgentState) -> Literal["collaborate", "end"]:
@@ -260,7 +303,7 @@ def build_graph():
     g.add_conditional_edges(
         "router",
         route_to_agent,
-        {"email": "email", "research": "research", "calendar": "calendar", "travel": "travel"},
+        {"email": "email", "research": "research", "calendar": "calendar", "travel": "travel", "error": END},
     )
     for agent in ["email", "research", "calendar", "travel"]:
         g.add_conditional_edges(agent, should_collaborate, {"collaborate": "collaboration", "end": END})
@@ -385,11 +428,16 @@ async def stream_graph(
     state = await asyncio.to_thread(router_node, initial)
 
     agent_map = _get_agent_registry()
-    primary_key = state.get("current_agent", "research")
-    if primary_key not in agent_map:
-        primary_key = "research"
-    primary_cls, primary_label = agent_map[primary_key]
+    primary_key = state.get("current_agent", "")
+    if state.get("error") or primary_key not in agent_map:
+        yield {
+            "type": "error",
+            "detail": state.get("agent_output") or state.get("error") or "Routing failed.",
+            "errors": state.get("errors", []),
+        }
+        return
 
+    primary_cls, primary_label = agent_map[primary_key]
     collaborate = bool(state.get("collaborate") and state.get("next_agent") in agent_map)
     next_key = state.get("next_agent") if collaborate else None
     next_label = agent_map[next_key][1] if next_key else None
