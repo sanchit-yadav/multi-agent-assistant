@@ -13,8 +13,6 @@ class Settings(BaseSettings):
     langfuse_public_key:        str   = ""
     langfuse_secret_key:        str   = ""
     langfuse_host:              str   = "http://localhost:3000"
-    supabase_url:               str   = ""
-    supabase_key:               str   = ""
     database_url:               str   = "sqlite+aiosqlite:///./agent.db"
     redis_url:                  str   = "redis://localhost:6379/0"
     qdrant_url:                 str   = "http://localhost:6333"
@@ -44,6 +42,24 @@ class Settings(BaseSettings):
     @property
     def is_development(self) -> bool:
         return self.app_env in ("development", "test")
+
+    def validate_runtime_security(self) -> None:
+        """Fail fast outside local development/test when default secrets remain configured."""
+        if self.is_development:
+            return
+        insecure_secrets = {
+            "",
+            "change-me",
+            "replace-with-long-random-secret",
+            "dev-secret",
+            "dev-local-only-secret-change-me",
+        }
+        if self.app_secret_key.strip() in insecure_secrets or len(self.app_secret_key.strip()) < 16:
+            raise RuntimeError("APP_SECRET_KEY must be set to a strong non-default secret outside development.")
+        if ":agent@" in self.database_url:
+            raise RuntimeError("POSTGRES_PASSWORD / DATABASE_URL must not use default 'agent' password outside development.")
+        if self.allow_public_demo and not self.demo_mode:
+            raise RuntimeError("ALLOW_PUBLIC_DEMO cannot be enabled when DEMO_MODE=false outside development.")
 
 
 @lru_cache

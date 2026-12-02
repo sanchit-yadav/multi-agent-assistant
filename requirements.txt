@@ -25,10 +25,10 @@ pydantic
 pydantic-settings
 email-validator
 sqlalchemy[asyncio]
+alembic
 asyncpg
 aiosqlite
-supabase
-redis[asyncio]
+redis>=8.0.1
 qdrant-client
 duckduckgo-search
 loguru
