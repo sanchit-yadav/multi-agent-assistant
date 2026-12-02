@@ -1,6 +1,5 @@
 import asyncio
-import hashlib
-import time
+import uuid
 
 from core.config import settings
 from core.logger import logger
@@ -58,15 +57,15 @@ def _embed_text(text: str) -> list[float]:
     return list(embedding_obj.values)
 
 
-async def store_memory(agent: str, session_id: str, text: str):
-    if not text or not text.strip():
+async def store_memory(user_id: str, agent: str, session_id: str, text: str):
+    if not user_id or not text or not text.strip():
         return
     client = None
     try:
         embedding = await asyncio.to_thread(_embed_text, text[:2000])
         from qdrant_client.models import PointStruct
 
-        pid = int(hashlib.md5(f"{session_id}{text}{time.time()}".encode()).hexdigest(), 16) % (2**32)
+        pid = str(uuid.uuid4())
         client = await get_qdrant()
         await client.upsert(
             collection_name=settings.qdrant_collection,
@@ -74,7 +73,7 @@ async def store_memory(agent: str, session_id: str, text: str):
                 PointStruct(
                     id=pid,
                     vector=embedding,
-                    payload={"agent": agent, "session_id": session_id, "text": text[:2000]},
+                    payload={"user_id": user_id, "agent": agent, "session_id": session_id, "text": text[:2000]},
                 )
             ],
         )
@@ -88,8 +87,8 @@ async def store_memory(agent: str, session_id: str, text: str):
                 pass
 
 
-async def search_memory(agent: str, query: str, limit: int = 3) -> list[str]:
-    if not query or not query.strip():
+async def search_memory(user_id: str, agent: str, query: str, limit: int = 3) -> list[str]:
+    if not user_id or not query or not query.strip():
         return []
     client = None
     try:
@@ -100,7 +99,12 @@ async def search_memory(agent: str, query: str, limit: int = 3) -> list[str]:
         response = await client.query_points(
             collection_name=settings.qdrant_collection,
             query=embedding,
-            query_filter=Filter(must=[FieldCondition(key="agent", match=MatchValue(value=agent))]),
+            query_filter=Filter(
+                must=[
+                    FieldCondition(key="user_id", match=MatchValue(value=user_id)),
+                    FieldCondition(key="agent", match=MatchValue(value=agent)),
+                ]
+            ),
             limit=limit,
         )
         return [
@@ -111,6 +115,34 @@ async def search_memory(agent: str, query: str, limit: int = 3) -> list[str]:
     except Exception as e:
         logger.warning(f"Qdrant search failed: {e}")
         return []
+    finally:
+        if client is not None:
+            try:
+                await client.close()
+            except Exception:
+                pass
+
+
+async def delete_user_vectors(user_id: str, session_id: str | None = None) -> tuple[bool, str]:
+    if not user_id:
+        return False, "Missing user_id"
+    client = None
+    try:
+        from qdrant_client.models import FieldCondition, Filter, FilterSelector, MatchValue
+
+        conditions = [FieldCondition(key="user_id", match=MatchValue(value=user_id))]
+        if session_id:
+            conditions.append(FieldCondition(key="session_id", match=MatchValue(value=session_id)))
+
+        client = await get_qdrant()
+        await client.delete(
+            collection_name=settings.qdrant_collection,
+            points_selector=FilterSelector(filter=Filter(must=conditions)),
+        )
+        return True, ""
+    except Exception as e:
+        logger.warning(f"Qdrant delete failed: {e}")
+        return False, str(e)
     finally:
         if client is not None:
             try:
