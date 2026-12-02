@@ -7,8 +7,8 @@
 ![FastAPI](https://img.shields.io/badge/API-FastAPI-009688?logo=fastapi)
 ![Streamlit](https://img.shields.io/badge/UI-Streamlit-FF4B4B?logo=streamlit)
 ![LangGraph](https://img.shields.io/badge/Orchestration-LangGraph-1C3C3C)
-![Groq](https://img.shields.io/badge/LLM-Groq%20Llama%203.3-orange)
-![Gemini](https://img.shields.io/badge/LLM-Gemini%202.5%20Flash-blue?logo=google)
+![Groq](https://img.shields.io/badge/LLM-Groq%20GPT--OSS%20120B-orange)
+![Gemini](https://img.shields.io/badge/LLM-Gemini%203.5%20Flash--Lite-blue?logo=google)
 ![License](https://img.shields.io/badge/License-MIT-green)
 
 ---
@@ -43,23 +43,23 @@ FastAPI Backend (api/main.py)
   ├── Guardrails (core/guardrails.py)        ← blocks empty, >4000 char, spam & prompt injection
   ├── Rate Limiter (db/redis_client.py)      ← sliding-window cap (50 req/hr/session, in-memory fallback)
   └── LangGraph Orchestrator (core/orchestrator.py)
-        ├── Auto / Collaborate Router (Groq Llama 3.3) or Manual Agent Bypass
+        ├── Auto / Collaborate Router (Groq openai/gpt-oss-120b → Gemini 3.5 Flash-Lite fallback) or Manual Bypass
         ├── 📧 EmailAgent     → Gmail API (OAuth2) + EmailSendAction / EmailReadAction
         ├── 🔍 ResearchAgent  → Tavily Search (DuckDuckGo fallback)
         ├── 📅 CalendarAgent  → Google Calendar API (OAuth2) + CalendarCreateAction / CalendarListAction
         └── ✈️ TravelAgent    → OpenStreetMap Nominatim + Overpass API
               │
-              ├── LLM Failover (agents/base_agent.py): Groq Llama 3.3 70B → Gemini 2.5 Flash
+              ├── LLM Failover (agents/base_agent.py): Groq openai/gpt-oss-120b → Gemini 3.5 Flash-Lite
               ├── Hot Memory:   Redis (1h TTL, graceful in-memory fallback)
               ├── Persistence:  PostgreSQL / SQLite via SQLAlchemy Async (ConversationHistory, ActionLog, ErrorLog)
-              ├── Vector RAG:   Qdrant + Gemini text-embedding-004 (semantic cross-session recall)
+              ├── Vector RAG:   Qdrant + Gemini gemini-embedding-2 (768d, collection agent_memory_v2_gemini_emb2_768)
               └── Telemetry:    Loguru + LangSmith + Langfuse
 ```
 
 ### Dual-Tier LLM Failover
 ```
-Groq Llama 3.3 fails (sync or mid-stream)
-   → auto-switches to Gemini 2.5 Flash
+Groq openai/gpt-oss-120b fails (sync or mid-stream)
+   → auto-switches to Gemini 3.5 Flash-Lite
    → records ErrorLog (resolved=true) to DB
    → streams/returns response without interrupting the user
 ```
@@ -92,11 +92,11 @@ Groq Llama 3.3 fails (sync or mid-stream)
 
 | Agent | Primary LLM & Fallback | Tools & APIs | Validation & Safety |
 |-------|------------------------|--------------|---------------------|
-| 📧 Email (`email`) | Groq Llama 3.3 $\rightarrow$ Gemini 2.5 Flash | Gmail API (`send`, `read`) | `EmailSendAction` (`EmailStr`), `DEMO_MODE` guard |
-| 🔍 Research (`research`) | Groq Llama 3.3 $\rightarrow$ Gemini 2.5 Flash | Tavily Search $\rightarrow$ DuckDuckGo | Source-cited prompt enrichment |
-| 📅 Calendar (`calendar`) | Groq Llama 3.3 $\rightarrow$ Gemini 2.5 Flash | Google Calendar API (`create`, `list`) | `CalendarCreateAction` (`YYYY-MM-DD`, `HH:MM`, 1–24h), `DEMO_MODE` guard |
-| ✈️ Travel (`travel`) | Groq Llama 3.3 $\rightarrow$ Gemini 2.5 Flash | OpenStreetMap Nominatim + Overpass | `TravelSearchPlace`, `TravelNearby` |
-| 🧭 Orchestrator | Groq Llama 3.3 | LangGraph `StateGraph` | `RoutingDecision` schema + research default fallback |
+| 📧 Email (`email`) | Groq `openai/gpt-oss-120b` $\rightarrow$ `gemini-3.5-flash-lite` | Gmail API (`send`, `read`) | `EmailSendAction` (`EmailStr`), `DEMO_MODE` guard |
+| 🔍 Research (`research`) | Groq `openai/gpt-oss-120b` $\rightarrow$ `gemini-3.5-flash-lite` | Tavily Search $\rightarrow$ DuckDuckGo | Source-cited prompt enrichment |
+| 📅 Calendar (`calendar`) | Groq `openai/gpt-oss-120b` $\rightarrow$ `gemini-3.5-flash-lite` | Google Calendar API (`create`, `list`) | `CalendarCreateAction` (`YYYY-MM-DD`, `HH:MM`, 1–24h), `DEMO_MODE` guard |
+| ✈️ Travel (`travel`) | Groq `openai/gpt-oss-120b` $\rightarrow$ `gemini-3.5-flash-lite` | OpenStreetMap Nominatim + Overpass | `TravelSearchPlace`, `TravelNearby` |
+| 🧭 Orchestrator | Groq `openai/gpt-oss-120b` $\rightarrow$ `gemini-3.5-flash-lite` | LangGraph `StateGraph` | `RoutingDecision` schema + explicit error on dual failure |
 
 ---
 
@@ -108,7 +108,7 @@ Groq Llama 3.3 fails (sync or mid-stream)
 | Backend API | FastAPI + Uvicorn (SSE streaming + REST) |
 | Frontend UI | Streamlit |
 | Orchestration | LangGraph (`StateGraph`) + LangChain Core |
-| LLMs | Groq (`llama-3.3-70b-versatile`) & Google Gemini (`gemini-2.5-flash`) |
+| LLMs | Groq (`openai/gpt-oss-120b`) & Google Gemini (`gemini-3.5-flash-lite`) |
 | Databases | PostgreSQL (`asyncpg`) / SQLite (`aiosqlite`), Redis, Qdrant |
 | External APIs | Gmail API, Google Calendar API, Tavily, DuckDuckGo, OpenStreetMap |
 | Observability | Loguru, LangSmith, Langfuse |
