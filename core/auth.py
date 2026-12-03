@@ -10,6 +10,7 @@ from pydantic import BaseModel
 
 from core.config import settings
 from core.logger import logger
+from core.request_context import set_request_user_id
 
 
 class AuthenticatedUser(BaseModel):
@@ -126,6 +127,7 @@ async def get_current_user(
             detail="Authentication required. Provide a valid Bearer token.",
             headers={"WWW-Authenticate": "Bearer"},
         )
+    set_request_user_id(user.user_id)
     return user
 
 

@@ -56,6 +56,13 @@
 | `AGENT_CLARIFY_MAX_CHARS` | `llm` | `int` | `400` | Optional | Public | `400` | Length threshold to detect clarifying questions |
 | `ORCHESTRATOR_MEMORY_LIMIT` | `llm` | `int` | `3` | Optional | Public | `3` | Semantic memories injected per agent turn |
 | `RESEARCH_MAX_QUERY_CHARS` | `llm` | `int` | `120` | Optional | Public | `120` | Max chars extracted for Step 2 Research queries |
+| `GROQ_ROUTER_STRUCTURED_METHOD` | `llm` | `str` | `json_schema` | Optional | Public | `json_schema` | Groq structured output strategy ('json_schema' avoids tool_use_failed) |
+| `GROQ_ROUTER_STRUCTURED_STRICT` | `llm` | `bool` | `True` | Optional | Public | `true` | Use strict constrained decoding when Groq model supports json_schema |
+| `GROQ_CIRCUIT_FAILURE_THRESHOLD` | `llm` | `int` | `3` | Optional | Public | `3` | Consecutive Groq failures before opening circuit breaker |
+| `GROQ_CIRCUIT_COOLDOWN_SECONDS` | `llm` | `float` | `30.0` | Optional | Public | `30.0` | Seconds Groq circuit stays open before half-open probe |
+| `GROQ_CIRCUIT_HALF_OPEN_MAX_CALLS` | `llm` | `int` | `1` | Optional | Public | `1` | Concurrent probe calls permitted in half-open circuit state |
+| `APPROX_CHARS_PER_TOKEN` | `llm` | `int` | `4` | Optional | Public | `4` | Character-per-token divisor used only when provider omits token usage |
+| `RESEARCH_URL_BUFFER_MAX_CHARS` | `llm` | `int` | `2048` | Optional | Public | `2048` | Max partial URL buffer held during ResearchAgent incremental streaming |
 | `RATE_LIMIT_MAX_PER_HOUR` | `rate_limits` | `int` | `50` | Optional | Public | `50` | Per-user and per-IP request cap per window |
 | `RATE_LIMIT_WINDOW_SECONDS` | `rate_limits` | `int` | `3600` | Optional | Public | `3600` | Sliding/fixed window size in seconds |
 | `PAGINATION_DEFAULT_LIMIT` | `rate_limits` | `int` | `50` | Optional | Public | `50` | Default page size on /approvals and /logs/* |
@@ -131,6 +138,14 @@
 | `TELEMETRY_PROBE_TEMPERATURE` | `retention` | `float` | `0.0` | Optional | Public | `0.0` | Sampling temp for CLI model health probe |
 | `TELEMETRY_PROBE_MAX_TOKENS` | `retention` | `int` | `16` | Optional | Public | `16` | Token budget for CLI model health probe |
 | `TELEMETRY_PROBE_TIMEOUT_SECONDS` | `retention` | `float` | `10.0` | Optional | Public | `10.0` | Timeout for CLI model health probe |
+| `LOG_JSON_ENABLED` | `retention` | `bool` | `True` | Optional | Public | `true` | Emit structured JSON log lines containing request_id and PII redaction |
+| `LOG_MESSAGE_MAX_LEN` | `retention` | `int` | `500` | Optional | Public | `500` | Maximum characters kept in redacted structured log messages |
+| `REQUEST_ID_HEADER` | `retention` | `str` | `X-Request-ID` | Optional | Public | `X-Request-ID` | HTTP correlation header propagated across logs and responses |
+| `REQUEST_ID_MAX_LEN` | `retention` | `int` | `64` | Optional | Public | `64` | Max accepted inbound request ID length |
+| `SESSION_TITLE_MAX_LENGTH` | `retention` | `int` | `120` | Optional | Public | `120` | Maximum character length allowed when naming chat sessions |
+| `METRICS_DEFAULT_WINDOW_DAYS` | `retention` | `int` | `30` | Optional | Public | `30` | Default lookback window for GET /metrics/summary |
+| `METRICS_MAX_WINDOW_DAYS` | `retention` | `int` | `365` | Optional | Public | `365` | Upper bound on window_days in GET /metrics/summary |
+| `TELEMETRY_COST_PRECISION` | `retention` | `int` | `6` | Optional | Public | `6` | Decimal places rounded for USD cost telemetry |
 | `MODEL_PRICING_JSON` | `pricing` | `str` | `{"openai/gpt-oss-120b": {"input_per_1m": 0.15...` | Optional | Public | `{"openai/gpt-oss-120b": {"input_per_1m"...` | Per-model USD per 1M input/output token rates |
 | `PRICING_DEFAULT_INPUT_PER_1M` | `pricing` | `float` | `0.2` | Optional | Public | `0.20` | Fallback input rate if model missing from MODEL_PRICING_JSON |
 | `PRICING_DEFAULT_OUTPUT_PER_1M` | `pricing` | `float` | `0.2` | Optional | Public | `0.20` | Fallback output rate if model missing from MODEL_PRICING_JSON |

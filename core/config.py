@@ -153,11 +153,18 @@ class LLMSettings(BaseModel):
     max_retries: int
     router_max_tokens: int
     router_reasoning_effort: str
+    groq_router_structured_method: str
+    groq_router_structured_strict: bool
+    groq_circuit_failure_threshold: int
+    groq_circuit_cooldown_seconds: float
+    groq_circuit_half_open_max_calls: int
+    approx_chars_per_token: int
     max_tool_rounds: int
     travel_tool_max_tokens: int
     clarify_max_chars: int
     orchestrator_memory_limit: int
     research_max_query_chars: int
+    research_url_buffer_max_chars: int
 
 
 class RateLimitSettings(BaseModel):
@@ -280,6 +287,17 @@ class PricingSettings(BaseModel):
 
 class CorsSettings(BaseModel):
     origins: list[str]
+
+
+class ObservabilitySettings(BaseModel):
+    log_json_enabled: bool
+    log_message_max_len: int
+    request_id_header: str
+    request_id_max_len: int
+    session_title_max_length: int
+    metrics_default_window_days: int
+    metrics_max_window_days: int
+    telemetry_cost_precision: int
 
 
 def get_field_fix_url(field_name: str) -> str:
@@ -513,6 +531,44 @@ class Settings(BaseSettings):
         ge=32,
         le=500,
         json_schema_extra=_meta("llm", example="120", impact="Max chars extracted for Step 2 Research queries"),
+    )
+    groq_router_structured_method: str = Field(
+        default="json_schema",
+        json_schema_extra=_meta("llm", example="json_schema", impact="Groq structured output strategy ('json_schema' avoids tool_use_failed)"),
+    )
+    groq_router_structured_strict: bool = Field(
+        default=True,
+        json_schema_extra=_meta("llm", example="true", impact="Use strict constrained decoding when Groq model supports json_schema"),
+    )
+    groq_circuit_failure_threshold: int = Field(
+        default=3,
+        ge=1,
+        le=50,
+        json_schema_extra=_meta("llm", example="3", impact="Consecutive Groq failures before opening circuit breaker"),
+    )
+    groq_circuit_cooldown_seconds: float = Field(
+        default=30.0,
+        ge=1.0,
+        le=600.0,
+        json_schema_extra=_meta("llm", example="30.0", impact="Seconds Groq circuit stays open before half-open probe"),
+    )
+    groq_circuit_half_open_max_calls: int = Field(
+        default=1,
+        ge=1,
+        le=10,
+        json_schema_extra=_meta("llm", example="1", impact="Concurrent probe calls permitted in half-open circuit state"),
+    )
+    approx_chars_per_token: int = Field(
+        default=4,
+        ge=1,
+        le=20,
+        json_schema_extra=_meta("llm", example="4", impact="Character-per-token divisor used only when provider omits token usage"),
+    )
+    research_url_buffer_max_chars: int = Field(
+        default=2048,
+        ge=128,
+        le=16384,
+        json_schema_extra=_meta("llm", example="2048", impact="Max partial URL buffer held during ResearchAgent incremental streaming"),
     )
 
     # ── Rate Limits & Pagination ──────────────────────────────────────────────
@@ -900,6 +956,50 @@ class Settings(BaseSettings):
         gt=0,
         json_schema_extra=_meta("retention", example="10.0", impact="Timeout for CLI model health probe"),
     )
+    log_json_enabled: bool = Field(
+        default=True,
+        json_schema_extra=_meta("retention", example="true", impact="Emit structured JSON log lines containing request_id and PII redaction"),
+    )
+    log_message_max_len: int = Field(
+        default=500,
+        ge=50,
+        le=10000,
+        json_schema_extra=_meta("retention", example="500", impact="Maximum characters kept in redacted structured log messages"),
+    )
+    request_id_header: str = Field(
+        default="X-Request-ID",
+        json_schema_extra=_meta("retention", example="X-Request-ID", impact="HTTP correlation header propagated across logs and responses"),
+    )
+    request_id_max_len: int = Field(
+        default=64,
+        ge=8,
+        le=128,
+        json_schema_extra=_meta("retention", example="64", impact="Max accepted inbound request ID length"),
+    )
+    session_title_max_length: int = Field(
+        default=120,
+        ge=10,
+        le=500,
+        json_schema_extra=_meta("retention", example="120", impact="Maximum character length allowed when naming chat sessions"),
+    )
+    metrics_default_window_days: int = Field(
+        default=30,
+        ge=1,
+        le=365,
+        json_schema_extra=_meta("retention", example="30", impact="Default lookback window for GET /metrics/summary"),
+    )
+    metrics_max_window_days: int = Field(
+        default=365,
+        ge=1,
+        le=3650,
+        json_schema_extra=_meta("retention", example="365", impact="Upper bound on window_days in GET /metrics/summary"),
+    )
+    telemetry_cost_precision: int = Field(
+        default=6,
+        ge=2,
+        le=12,
+        json_schema_extra=_meta("retention", example="6", impact="Decimal places rounded for USD cost telemetry"),
+    )
 
     # ── Per-Model Pricing (USD per 1M tokens) ─────────────────────────────────
     model_pricing_json: str = Field(
@@ -1019,11 +1119,18 @@ class Settings(BaseSettings):
             max_retries=self.llm_max_retries,
             router_max_tokens=self.router_max_tokens,
             router_reasoning_effort=self.router_reasoning_effort,
+            groq_router_structured_method=self.groq_router_structured_method,
+            groq_router_structured_strict=self.groq_router_structured_strict,
+            groq_circuit_failure_threshold=self.groq_circuit_failure_threshold,
+            groq_circuit_cooldown_seconds=self.groq_circuit_cooldown_seconds,
+            groq_circuit_half_open_max_calls=self.groq_circuit_half_open_max_calls,
+            approx_chars_per_token=self.approx_chars_per_token,
             max_tool_rounds=self.max_tool_rounds,
             travel_tool_max_tokens=self.travel_tool_max_tokens,
             clarify_max_chars=self.agent_clarify_max_chars,
             orchestrator_memory_limit=self.orchestrator_memory_limit,
             research_max_query_chars=self.research_max_query_chars,
+            research_url_buffer_max_chars=self.research_url_buffer_max_chars,
         )
 
     @property
@@ -1163,6 +1270,19 @@ class Settings(BaseSettings):
     def cors(self) -> CorsSettings:
         return CorsSettings(
             origins=[o.strip() for o in self.cors_origins.split(",") if o.strip()],
+        )
+
+    @property
+    def observability(self) -> ObservabilitySettings:
+        return ObservabilitySettings(
+            log_json_enabled=self.log_json_enabled,
+            log_message_max_len=self.log_message_max_len,
+            request_id_header=self.request_id_header,
+            request_id_max_len=self.request_id_max_len,
+            session_title_max_length=self.session_title_max_length,
+            metrics_default_window_days=self.metrics_default_window_days,
+            metrics_max_window_days=self.metrics_max_window_days,
+            telemetry_cost_precision=self.telemetry_cost_precision,
         )
 
 
