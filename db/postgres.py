@@ -1,13 +1,16 @@
+import math
 from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import (
     Boolean,
     Column,
     DateTime,
+    Float,
     Integer,
     String,
     Text,
     TypeDecorator,
+    UniqueConstraint,
     delete,
     desc,
     select,
@@ -110,6 +113,37 @@ class PendingAction(Base):
     created_at   = Column(UTCDateTime(), server_default=func.now())
     expires_at   = Column(UTCDateTime(), nullable=False)
     resolved_at  = Column(UTCDateTime(), nullable=True)
+
+
+class ChatSession(Base):
+    __tablename__ = "chat_sessions"
+    __table_args__ = (UniqueConstraint("user_id", "session_id", name="uq_chat_sessions_user_session"),)
+    id         = Column(Integer, primary_key=True, autoincrement=True)
+    user_id    = Column(String(128), index=True, nullable=False)
+    session_id = Column(String(128), index=True, nullable=False)
+    title      = Column(String(256), nullable=False, default="")
+    created_at = Column(UTCDateTime(), server_default=func.now())
+    updated_at = Column(UTCDateTime(), server_default=func.now())
+
+
+class UsageEvent(Base):
+    __tablename__ = "usage_events"
+    id               = Column(Integer, primary_key=True, autoincrement=True)
+    user_id          = Column(String(128), index=True, nullable=False)
+    session_id       = Column(String(128), index=True, nullable=False)
+    request_id       = Column(String(64), index=True, nullable=False, default="-")
+    agent            = Column(String(50), index=True, nullable=False)
+    provider         = Column(String(50), nullable=False)
+    model            = Column(String(120), nullable=False)
+    latency_ms       = Column(Integer, nullable=False, default=0)
+    fallback_used    = Column(Boolean, nullable=False, default=False)
+    success          = Column(Boolean, nullable=False, default=True)
+    input_tokens     = Column(Integer, nullable=False, default=0)
+    output_tokens    = Column(Integer, nullable=False, default=0)
+    total_tokens     = Column(Integer, nullable=False, default=0)
+    tokens_estimated = Column(Boolean, nullable=False, default=True)
+    cost_usd         = Column(Float, nullable=False, default=0.0)
+    created_at       = Column(UTCDateTime(), index=True, server_default=func.now())
 
 
 async def _ensure_user_id_columns(conn):
@@ -427,4 +461,310 @@ async def purge_expired_logs(db: AsyncSession, retention_days: int | None = None
     cutoff = datetime.now(UTC) - timedelta(days=days)
     r1 = await db.execute(delete(ActionLog).where(ActionLog.created_at < cutoff))
     r2 = await db.execute(delete(ErrorLog).where(ErrorLog.created_at < cutoff))
-    return (r1.rowcount or 0) + (r2.rowcount or 0)
+    r3 = await db.execute(delete(UsageEvent).where(UsageEvent.created_at < cutoff))
+    return (r1.rowcount or 0) + (r2.rowcount or 0) + (r3.rowcount or 0)
+
+
+async def upsert_chat_session(
+    db: AsyncSession, user_id: str, session_id: str, title_candidate: str = ""
+) -> ChatSession:
+    now = datetime.now(UTC)
+    existing = (
+        await db.execute(
+            select(ChatSession).where(ChatSession.user_id == user_id, ChatSession.session_id == session_id)
+        )
+    ).scalar_one_or_none()
+    cap = settings.observability.session_title_max_length
+    clean_candidate = " ".join((title_candidate or "").split())[:cap]
+    if existing is not None:
+        existing.updated_at = now
+        if not existing.title and clean_candidate:
+            existing.title = clean_candidate
+        return existing
+    row = ChatSession(
+        user_id=user_id,
+        session_id=session_id,
+        title=clean_candidate or session_id,
+        created_at=now,
+        updated_at=now,
+    )
+    db.add(row)
+    return row
+
+
+async def _collect_session_summaries(db: AsyncSession, user_id: str) -> dict[str, dict]:
+    agg_q = (
+        select(
+            ConversationHistory.session_id,
+            func.count(ConversationHistory.id),
+            func.min(ConversationHistory.created_at),
+            func.max(ConversationHistory.created_at),
+        )
+        .where(ConversationHistory.user_id == user_id)
+        .group_by(ConversationHistory.session_id)
+    )
+    agg_rows = (await db.execute(agg_q)).all()
+
+    agents_q = (
+        select(ConversationHistory.session_id, ConversationHistory.agent)
+        .where(ConversationHistory.user_id == user_id)
+        .distinct()
+    )
+    agents_map: dict[str, list[str]] = {}
+    for sid, agent in (await db.execute(agents_q)).all():
+        if sid and agent:
+            agents_map.setdefault(sid, []).append(agent)
+
+    session_rows = (
+        await db.execute(select(ChatSession).where(ChatSession.user_id == user_id))
+    ).scalars().all()
+    by_sid: dict[str, dict] = {}
+
+    for row in session_rows:
+        by_sid[row.session_id] = {
+            "session_id": row.session_id,
+            "title": row.title or row.session_id,
+            "message_count": 0,
+            "agents_used": sorted(agents_map.get(row.session_id, [])),
+            "created_at": row.created_at,
+            "last_message_at": row.updated_at or row.created_at,
+        }
+
+    for sid, msg_count, first_at, last_at in agg_rows:
+        if not sid:
+            continue
+        cur = by_sid.get(sid)
+        if cur is None:
+            by_sid[sid] = {
+                "session_id": sid,
+                "title": sid,
+                "message_count": int(msg_count or 0),
+                "agents_used": sorted(agents_map.get(sid, [])),
+                "created_at": first_at,
+                "last_message_at": last_at or first_at,
+            }
+        else:
+            cur["message_count"] = int(msg_count or 0)
+            if first_at and (cur["created_at"] is None or first_at < cur["created_at"]):
+                cur["created_at"] = first_at
+            if last_at and (cur["last_message_at"] is None or last_at > cur["last_message_at"]):
+                cur["last_message_at"] = last_at
+
+    return by_sid
+
+
+def _format_session_summary(item: dict) -> dict:
+    created = item.get("created_at")
+    last_dt = item.get("last_message_at") or created
+    return {
+        "session_id": item["session_id"],
+        "title": item["title"],
+        "message_count": item["message_count"],
+        "agents_used": item["agents_used"],
+        "created_at": created.isoformat() if created else "",
+        "last_message_at": last_dt.isoformat() if last_dt else "",
+    }
+
+
+async def list_user_sessions(
+    db: AsyncSession, user_id: str, limit: int | None = None, offset: int = 0
+) -> tuple[list[dict], int]:
+    lim = limit if limit is not None else settings.rate_limit.pagination_default_limit
+    summaries = list((await _collect_session_summaries(db, user_id)).values())
+    summaries.sort(
+        key=lambda x: (x.get("last_message_at") or datetime.min.replace(tzinfo=UTC), x["session_id"]),
+        reverse=True,
+    )
+    total = len(summaries)
+    sliced = summaries[max(0, offset) : max(0, offset) + lim]
+    return [_format_session_summary(s) for s in sliced], total
+
+
+async def rename_chat_session(
+    db: AsyncSession, user_id: str, session_id: str, new_title: str
+) -> dict | None:
+    summaries = await _collect_session_summaries(db, user_id)
+    if session_id not in summaries:
+        return None
+    row = (
+        await db.execute(
+            select(ChatSession).where(ChatSession.user_id == user_id, ChatSession.session_id == session_id)
+        )
+    ).scalar_one_or_none()
+    now = datetime.now(UTC)
+    clean_title = new_title.strip()[: settings.observability.session_title_max_length]
+    if row is None:
+        row = ChatSession(
+            user_id=user_id,
+            session_id=session_id,
+            title=clean_title,
+            created_at=summaries[session_id].get("created_at") or now,
+            updated_at=now,
+        )
+        db.add(row)
+    else:
+        row.title = clean_title
+        row.updated_at = now
+    summaries[session_id]["title"] = clean_title
+    summaries[session_id]["last_message_at"] = now
+    return _format_session_summary(summaries[session_id])
+
+
+async def list_session_messages(
+    db: AsyncSession,
+    user_id: str,
+    session_id: str,
+    limit: int | None = None,
+    offset: int = 0,
+) -> tuple[list[dict], str, int]:
+    lim = limit if limit is not None else settings.rate_limit.pagination_default_limit
+    total = (
+        await db.execute(
+            select(func.count(ConversationHistory.id)).where(
+                ConversationHistory.user_id == user_id,
+                ConversationHistory.session_id == session_id,
+            )
+        )
+    ).scalar_one()
+
+    rows = (
+        await db.execute(
+            select(ConversationHistory)
+            .where(ConversationHistory.user_id == user_id, ConversationHistory.session_id == session_id)
+            .order_by(ConversationHistory.id.asc())
+            .offset(max(0, offset))
+            .limit(lim)
+        )
+    ).scalars().all()
+
+    sess_row = (
+        await db.execute(
+            select(ChatSession).where(ChatSession.user_id == user_id, ChatSession.session_id == session_id)
+        )
+    ).scalar_one_or_none()
+
+    title = sess_row.title if sess_row and sess_row.title else ""
+    msgs = [
+        {
+            "id": r.id,
+            "agent": r.agent or "",
+            "role": r.role or "",
+            "content": r.content or "",
+            "created_at": r.created_at.isoformat() if r.created_at else "",
+        }
+        for r in rows
+    ]
+    return msgs, title, int(total or 0)
+
+
+async def delete_chat_session(db: AsyncSession, user_id: str, session_id: str) -> int:
+    res = await db.execute(
+        delete(ChatSession).where(ChatSession.user_id == user_id, ChatSession.session_id == session_id)
+    )
+    return res.rowcount or 0
+
+
+async def save_usage_event(
+    db: AsyncSession,
+    *,
+    user_id: str,
+    session_id: str,
+    request_id: str,
+    agent: str,
+    provider: str,
+    model: str,
+    latency_ms: int,
+    fallback_used: bool,
+    success: bool,
+    input_tokens: int,
+    output_tokens: int,
+    total_tokens: int,
+    tokens_estimated: bool,
+    cost_usd: float,
+) -> UsageEvent:
+    row = UsageEvent(
+        user_id=user_id,
+        session_id=session_id,
+        request_id=request_id or "-",
+        agent=agent,
+        provider=provider,
+        model=model,
+        latency_ms=max(0, int(latency_ms)),
+        fallback_used=bool(fallback_used),
+        success=bool(success),
+        input_tokens=max(0, int(input_tokens)),
+        output_tokens=max(0, int(output_tokens)),
+        total_tokens=max(0, int(total_tokens)),
+        tokens_estimated=bool(tokens_estimated),
+        cost_usd=max(0.0, float(cost_usd)),
+        created_at=datetime.now(UTC),
+    )
+    db.add(row)
+    return row
+
+
+def _percentile_ms(sorted_values: list[int], percentile: int) -> int:
+    if not sorted_values:
+        return 0
+    idx = max(0, min(len(sorted_values) - 1, math.ceil((percentile / 100.0) * len(sorted_values)) - 1))
+    return sorted_values[idx]
+
+
+async def get_metrics_summary(db: AsyncSession, user_id: str, window_days: int | None = None) -> dict:
+    days = window_days if window_days is not None else settings.observability.metrics_default_window_days
+    cutoff = datetime.now(UTC) - timedelta(days=days)
+    rows = (
+        await db.execute(
+            select(UsageEvent).where(UsageEvent.user_id == user_id, UsageEvent.created_at >= cutoff)
+        )
+    ).scalars().all()
+
+    precision = settings.observability.telemetry_cost_precision
+    grouped: dict[str, list[UsageEvent]] = {}
+    for r in rows:
+        grouped.setdefault(r.agent, []).append(r)
+
+    by_agent: dict[str, dict] = {}
+    for agent_key, items in sorted(grouped.items()):
+        lats = sorted(int(i.latency_ms or 0) for i in items)
+        req_count = len(items)
+        succ_count = sum(1 for i in items if i.success)
+        fb_count = sum(1 for i in items if i.fallback_used)
+        in_tok = sum(int(i.input_tokens or 0) for i in items)
+        out_tok = sum(int(i.output_tokens or 0) for i in items)
+        tot_tok = sum(int(i.total_tokens or 0) for i in items)
+        cost = round(sum(float(i.cost_usd or 0.0) for i in items), precision)
+        est_count = sum(1 for i in items if i.tokens_estimated)
+        by_agent[agent_key] = {
+            "request_count": req_count,
+            "success_count": succ_count,
+            "fallback_count": fb_count,
+            "fallback_rate": round(fb_count / req_count, 4) if req_count else 0.0,
+            "avg_latency_ms": round(sum(lats) / req_count, 2) if req_count else 0.0,
+            "p50_latency_ms": _percentile_ms(lats, 50),
+            "p95_latency_ms": _percentile_ms(lats, 95),
+            "p99_latency_ms": _percentile_ms(lats, 99),
+            "input_tokens": in_tok,
+            "output_tokens": out_tok,
+            "total_tokens": tot_tok,
+            "cost_usd": cost,
+            "tokens_estimated_count": est_count,
+        }
+
+    total_reqs = len(rows)
+    total_fb = sum(1 for r in rows if r.fallback_used)
+    est_reqs = sum(1 for r in rows if r.tokens_estimated)
+    return {
+        "window_days": days,
+        "total_requests": total_reqs,
+        "fallback_count": total_fb,
+        "fallback_rate": round(total_fb / total_reqs, 4) if total_reqs else 0.0,
+        "total_input_tokens": sum(int(r.input_tokens or 0) for r in rows),
+        "total_output_tokens": sum(int(r.output_tokens or 0) for r in rows),
+        "total_tokens": sum(int(r.total_tokens or 0) for r in rows),
+        "total_cost_usd": round(sum(float(r.cost_usd or 0.0) for r in rows), precision),
+        "has_estimated_tokens": est_reqs > 0,
+        "actual_requests_count": total_reqs - est_reqs,
+        "estimated_requests_count": est_reqs,
+        "by_agent": by_agent,
+    }

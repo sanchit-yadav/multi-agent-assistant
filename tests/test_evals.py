@@ -122,12 +122,19 @@ def test_routing_eval_live_accuracy(monkeypatch):
     passed = 0
     failures = []
     latencies_ms = []
+    groq_fallbacks = 0
+    tool_use_failed_count = 0
 
     for case in dataset:
         mode = "collaborate" if case["expected_collaborate"] else "auto"
         t0 = time.perf_counter()
         res = router_node({"user_input": case["query"], "agent_mode": mode, "errors": []})
         latencies_ms.append(int((time.perf_counter() - t0) * 1000))
+        if res.get("provider") != "groq":
+            groq_fallbacks += 1
+        for err in res.get("errors", []):
+            if "tool_use_failed" in str(err.get("error", "")):
+                tool_use_failed_count += 1
         ok = (
             res["current_agent"] == case["expected_agent"]
             and res["collaborate"] == case["expected_collaborate"]
@@ -139,7 +146,17 @@ def test_routing_eval_live_accuracy(monkeypatch):
             failures.append((case["id"], res["current_agent"], res["next_agent"]))
 
     accuracy = passed / len(dataset)
-    print(json.dumps({"eval": "routing", "accuracy": accuracy, "avg_ms": sum(latencies_ms) // len(latencies_ms)}))
+    print(
+        json.dumps({
+            "eval": "routing",
+            "total": len(dataset),
+            "accuracy": accuracy,
+            "groq_fallbacks": groq_fallbacks,
+            "tool_use_failed": tool_use_failed_count,
+            "avg_ms": sum(latencies_ms) // len(latencies_ms),
+        })
+    )
+    assert tool_use_failed_count == 0, f"Groq tool_use_failed occurred {tool_use_failed_count} times"
     assert accuracy >= 0.85, f"Live routing accuracy {accuracy:.0%} below 85%: {failures}"
 
 

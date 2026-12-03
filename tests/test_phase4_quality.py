@@ -185,7 +185,15 @@ def test_alembic_upgrade_head_creates_all_tables(tmp_path):
     sync_engine = create_engine(f"sqlite:///{db_file.as_posix()}")
     tables = set(inspect(sync_engine).get_table_names())
     sync_engine.dispose()
-    assert {"conversation_histories", "action_logs", "error_logs", "pending_actions", "alembic_version"} <= tables
+    assert {
+        "conversation_histories",
+        "action_logs",
+        "error_logs",
+        "pending_actions",
+        "chat_sessions",
+        "usage_events",
+        "alembic_version",
+    } <= tables
 
 
 def test_logs_and_approvals_pagination_offset(monkeypatch):

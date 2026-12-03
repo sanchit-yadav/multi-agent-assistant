@@ -47,9 +47,15 @@ from core.pydantic_schemas import (
     LimitsMetaOut,
     LinksMetaOut,
     MetaResponse,
+    MetricsSummaryResponse,
     ModelsMetaOut,
     PendingActionOut,
+    SessionListResponse,
+    SessionMemoryResponse,
+    SessionRenameRequest,
+    SessionSummaryOut,
 )
+from core.request_context import get_request_id, reset_request_context, set_request_context
 from db.postgres import (
     AsyncSessionLocal,
     PendingAction,
@@ -60,16 +66,23 @@ from db.postgres import (
     clear_user_pending_actions,
     close_db,
     create_pending_action,
+    delete_chat_session,
     finalize_pending_action,
     get_db,
+    get_metrics_summary,
     init_db,
     list_action_logs,
     list_error_logs,
     list_pending_actions,
+    list_session_messages,
+    list_user_sessions,
     purge_expired_logs,
+    rename_chat_session,
     save_action_log,
     save_error_log,
     save_message,
+    save_usage_event,
+    upsert_chat_session,
 )
 from db.qdrant_client import check_qdrant_health, close_qdrant, delete_user_vectors, store_memory
 from db.redis_client import (
@@ -79,7 +92,7 @@ from db.redis_client import (
     get_rate_limit_count,
     increment_rate_limit,
 )
-from tools.maps_tool import close_maps_session
+from tools.maps_tool import close_async_maps_session, close_maps_session
 
 MAX_REQUESTS_PER_HOUR = settings.rate_limit.max_requests_per_hour
 _background_tasks: set[asyncio.Task] = set()
@@ -130,6 +143,7 @@ async def lifespan(app: FastAPI):
     await close_qdrant()
     await close_redis()
     await close_db()
+    await close_async_maps_session()
     close_maps_session()
     logger.info("Shutting down")
 
@@ -144,9 +158,30 @@ app = FastAPI(
 app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.cors.origins,
-    allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
-    allow_headers=["Authorization", "Content-Type", "X-Auth-Token"],
+    allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type", "X-Auth-Token", settings.observability.request_id_header],
+    expose_headers=[settings.observability.request_id_header],
 )
+
+_SAFE_REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+
+
+@app.middleware("http")
+async def request_id_middleware(request: Request, call_next):
+    header_name = settings.observability.request_id_header
+    raw_id = (request.headers.get(header_name) or "").strip()
+    max_len = settings.observability.request_id_max_len
+    if raw_id and len(raw_id) <= max_len and _SAFE_REQUEST_ID_RE.fullmatch(raw_id):
+        req_id = raw_id
+    else:
+        req_id = uuid.uuid4().hex
+    tokens = set_request_context(request_id=req_id)
+    try:
+        response = await call_next(request)
+    finally:
+        reset_request_context(tokens)
+    response.headers[header_name] = req_id
+    return response
 
 
 def _to_pending_out(row: PendingAction) -> PendingActionOut:
@@ -331,6 +366,38 @@ async def _persist_chat_results(
         second_key = state["next_agent"]
         await save_message(db, user_id, session_id, second_key, "user", step2_input or clean_input)
         await save_message(db, user_id, session_id, second_key, "assistant", step2_reply)
+
+    await upsert_chat_session(db, user_id, session_id, title_candidate=clean_input)
+
+    req_id = get_request_id()
+    for t in state.get("telemetry", []):
+        model_id = t.get("model") or settings.groq_model
+        in_tok = int(t.get("input_tokens", 0))
+        out_tok = int(t.get("output_tokens", 0))
+        tot_tok = int(t.get("total_tokens", in_tok + out_tok))
+        cost_usd = t.get("cost_usd")
+        if cost_usd is None:
+            cost_usd = round(
+                settings.pricing.estimate_cost_usd(model_id, in_tok, out_tok),
+                settings.observability.telemetry_cost_precision,
+            )
+        await save_usage_event(
+            db,
+            user_id=user_id,
+            session_id=session_id,
+            request_id=req_id,
+            agent=t.get("agent", primary_agent or "orchestrator"),
+            provider=t.get("provider", state.get("provider", "groq")),
+            model=model_id,
+            latency_ms=int(t.get("latency_ms", 0)),
+            fallback_used=bool(t.get("fallback_used", False)),
+            success=bool(t.get("success", True)),
+            input_tokens=in_tok,
+            output_tokens=out_tok,
+            total_tokens=tot_tok,
+            tokens_estimated=bool(t.get("tokens_estimated", True)),
+            cost_usd=float(cost_usd),
+        )
 
     for act in state.get("actions", []):
         await save_action_log(
@@ -706,6 +773,74 @@ async def get_error_logs(
     ]
 
 
+@app.get("/sessions", response_model=SessionListResponse)
+async def list_sessions(
+    limit: int | None = Query(default=None),
+    offset: int = Query(default=0, ge=0),
+    user: AuthenticatedUser = Depends(get_current_user),
+    db=Depends(get_db),
+):
+    lim = _bounded_limit(limit)
+    items, total = await list_user_sessions(db, user.user_id, limit=lim, offset=offset)
+    return SessionListResponse(
+        sessions=[SessionSummaryOut(**item) for item in items],
+        total=total,
+        limit=lim,
+        offset=offset,
+        has_more=(offset + len(items)) < total,
+    )
+
+
+@app.patch("/sessions/{session_id}", response_model=SessionSummaryOut)
+async def patch_session_title(
+    body: SessionRenameRequest,
+    session_id: str = FastApiPath(..., pattern=SESSION_ID_PATTERN),
+    user: AuthenticatedUser = Depends(get_current_user),
+    db=Depends(get_db),
+):
+    updated = await rename_chat_session(db, user.user_id, session_id, body.title)
+    if updated is None:
+        raise HTTPException(status_code=404, detail="Session not found.")
+    return SessionSummaryOut(**updated)
+
+
+@app.get("/memory/{session_id}", response_model=SessionMemoryResponse)
+async def get_session_memory(
+    session_id: str = FastApiPath(..., pattern=SESSION_ID_PATTERN),
+    limit: int | None = Query(default=None),
+    offset: int = Query(default=0, ge=0),
+    user: AuthenticatedUser = Depends(get_current_user),
+    db=Depends(get_db),
+):
+    lim = _bounded_limit(limit)
+    messages, title, total = await list_session_messages(db, user.user_id, session_id, limit=lim, offset=offset)
+    return SessionMemoryResponse(
+        session_id=session_id,
+        title=title,
+        total=total,
+        limit=lim,
+        offset=offset,
+        messages=messages,
+    )
+
+
+@app.get("/metrics/summary", response_model=MetricsSummaryResponse)
+async def metrics_summary(
+    window_days: int | None = Query(default=None),
+    user: AuthenticatedUser = Depends(get_current_user),
+    db=Depends(get_db),
+):
+    max_days = settings.observability.metrics_max_window_days
+    days = window_days if window_days is not None else settings.observability.metrics_default_window_days
+    if days < 1 or days > max_days:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=f"window_days must be between 1 and {max_days}.",
+        )
+    summary = await get_metrics_summary(db, user.user_id, window_days=days)
+    return MetricsSummaryResponse(**summary)
+
+
 @app.delete("/memory/{session_id}")
 async def clear_memory(
     session_id: str = FastApiPath(..., pattern=SESSION_ID_PATTERN),
@@ -719,6 +854,11 @@ async def clear_memory(
         deleted["db_history"] = await clear_session_history(db, user.user_id, session_id)
     except Exception as e:
         errors["db_history"] = str(e)
+
+    try:
+        deleted["db_sessions"] = await delete_chat_session(db, user.user_id, session_id)
+    except Exception as e:
+        errors["db_sessions"] = str(e)
 
     try:
         deleted["db_pending_actions"] = await clear_user_pending_actions(db, user.user_id, session_id)

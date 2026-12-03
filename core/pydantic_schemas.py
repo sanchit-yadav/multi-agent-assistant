@@ -312,3 +312,83 @@ class MetaResponse(BaseModel):
     limits:           LimitsMetaOut
     features:         FeaturesMetaOut
     links:            LinksMetaOut
+
+
+class SessionSummaryOut(BaseModel):
+    session_id:      str
+    title:           str
+    message_count:   int
+    agents_used:     list[str] = Field(default_factory=list)
+    created_at:      str = ""
+    last_message_at: str = ""
+
+
+class SessionListResponse(BaseModel):
+    sessions: list[SessionSummaryOut]
+    total:    int
+    limit:    int
+    offset:   int
+    has_more: bool
+
+
+class SessionRenameRequest(BaseModel):
+    title: str
+
+    @field_validator("title")
+    @classmethod
+    def validate_title(cls, v: str) -> str:
+        cleaned = (v or "").strip()
+        if not cleaned:
+            raise ValueError("Session title cannot be empty")
+        max_len = settings.observability.session_title_max_length
+        if len(cleaned) > max_len:
+            raise ValueError(f"Session title must be <= {max_len} characters")
+        return cleaned
+
+
+class SessionMessageOut(BaseModel):
+    id:         int
+    agent:      str
+    role:       str
+    content:    str
+    created_at: str = ""
+
+
+class SessionMemoryResponse(BaseModel):
+    session_id: str
+    title:      str = ""
+    total:      int
+    limit:      int
+    offset:     int
+    messages:   list[SessionMessageOut] = Field(default_factory=list)
+
+
+class AgentMetricsOut(BaseModel):
+    request_count:          int
+    success_count:          int
+    fallback_count:         int
+    fallback_rate:          float
+    avg_latency_ms:         float
+    p50_latency_ms:         int
+    p95_latency_ms:         int
+    p99_latency_ms:         int
+    input_tokens:           int
+    output_tokens:          int
+    total_tokens:           int
+    cost_usd:               float
+    tokens_estimated_count: int
+
+
+class MetricsSummaryResponse(BaseModel):
+    window_days:              int
+    total_requests:           int
+    fallback_count:           int
+    fallback_rate:            float
+    total_input_tokens:       int
+    total_output_tokens:      int
+    total_tokens:             int
+    total_cost_usd:           float
+    has_estimated_tokens:     bool
+    actual_requests_count:    int
+    estimated_requests_count: int
+    by_agent:                 dict[str, AgentMetricsOut] = Field(default_factory=dict)
