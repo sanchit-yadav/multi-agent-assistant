@@ -59,6 +59,11 @@ jobs:
       - name: Lint with Ruff
         run: uv run ruff check .
 
+      - name: Enforce Rule-0 zero-hardcoding check and config docs sync
+        run: |
+          uv run python -m scripts.check_hardcoding
+          uv run python -m scripts.generate_config_docs --check
+
       - name: Wait for Qdrant readiness
         run: |
           for i in $(seq 1 30); do

@@ -279,15 +279,14 @@ def test_qdrant_and_agent_client_reuse_and_cleanup(monkeypatch):
 def test_runtime_security_validation_rejects_default_secrets_in_production():
     from core.config import Settings
 
-    prod = Settings(
-        groq_api_key="g",
-        gemini_api_key="m",
-        tavily_api_key="t",
-        app_env="production",
-        app_secret_key="change-me",
-    )
     with pytest.raises(RuntimeError, match="APP_SECRET_KEY"):
-        prod.validate_runtime_security()
+        Settings(
+            groq_api_key="g",
+            gemini_api_key="m",
+            tavily_api_key="t",
+            app_env="production",
+            app_secret_key="change-me",
+        )
 
     dev = Settings(
         groq_api_key="g",
