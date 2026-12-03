@@ -129,6 +129,62 @@ def trace_agent_call(agent_name: str):
     return decorator
 
 
+def _extract_raw_usage_counts(ai_msg: object | None) -> tuple[int, int, int] | None:
+    if ai_msg is None:
+        return None
+    usage = getattr(ai_msg, "usage_metadata", None)
+    if isinstance(usage, dict):
+        in_tok = int(usage.get("input_tokens") or 0)
+        out_tok = int(usage.get("output_tokens") or 0)
+        tot_tok = int(usage.get("total_tokens") or (in_tok + out_tok))
+        if in_tok > 0 or out_tok > 0 or tot_tok > 0:
+            return in_tok, out_tok, tot_tok
+    resp_meta = getattr(ai_msg, "response_metadata", None)
+    if isinstance(resp_meta, dict):
+        tok_usage = resp_meta.get("token_usage") or resp_meta.get("usage")
+        if isinstance(tok_usage, dict):
+            in_tok = int(tok_usage.get("prompt_tokens") or tok_usage.get("input_tokens") or 0)
+            out_tok = int(tok_usage.get("completion_tokens") or tok_usage.get("output_tokens") or 0)
+            tot_tok = int(tok_usage.get("total_tokens") or (in_tok + out_tok))
+            if in_tok > 0 or out_tok > 0 or tot_tok > 0:
+                return in_tok, out_tok, tot_tok
+    return None
+
+
+def extract_token_usage(
+    ai_msg: object | None,
+    *,
+    prompt_text: str = "",
+    output_text: str = "",
+    model: str | None = None,
+) -> dict:
+    """Return actual provider token counts when returned, otherwise marked char-based estimates."""
+    model_id = model or settings.groq_model
+    counts = _extract_raw_usage_counts(ai_msg)
+    if counts is not None:
+        in_tok, out_tok, tot_tok = counts
+        tokens_estimated = False
+    else:
+        divisor = settings.llm.approx_chars_per_token
+        in_tok = max(1, len(prompt_text) // divisor) if prompt_text else 0
+        out_tok = max(1, len(output_text) // divisor) if output_text else 0
+        tot_tok = in_tok + out_tok
+        tokens_estimated = True
+
+    cost_usd = round(
+        settings.pricing.estimate_cost_usd(model_id, in_tok, out_tok),
+        settings.observability.telemetry_cost_precision,
+    )
+    return {
+        "model": model_id,
+        "input_tokens": in_tok,
+        "output_tokens": out_tok,
+        "total_tokens": tot_tok,
+        "tokens_estimated": tokens_estimated,
+        "cost_usd": cost_usd,
+    }
+
+
 def check_models_live() -> dict[str, str]:
     """Scheduled/CLI probe checking primary Groq and fallback Gemini model availability."""
     status: dict[str, str] = {}

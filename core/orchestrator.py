@@ -7,14 +7,16 @@ from collections.abc import AsyncGenerator
 from typing import Annotated, Literal, TypedDict
 
 from langchain_core.messages import HumanMessage, SystemMessage
-from langchain_core.runnables import RunnableConfig
+from langchain_core.runnables import Runnable, RunnableConfig
 from langchain_google_genai import ChatGoogleGenerativeAI
 from langchain_groq import ChatGroq
 from langgraph.graph import END, StateGraph
 
 from core.config import settings
 from core.logger import logger
+from core.observability import extract_token_usage
 from core.pydantic_schemas import RoutingDecision
+from core.resilience import get_groq_circuit_breaker
 from db.postgres import AsyncSessionLocal, load_recent_messages
 from db.qdrant_client import search_memory
 from db.redis_client import load_hot_memory, save_hot_memory
@@ -51,6 +53,7 @@ class AgentState(TypedDict):
     actions:         Annotated[list[dict], operator.add]
     errors:          Annotated[list[dict], operator.add]
     pending_actions: Annotated[list[dict], operator.add]
+    telemetry:       Annotated[list[dict], operator.add]
     error:           str | None
 
 
@@ -124,17 +127,81 @@ def _emit_from_config(config: RunnableConfig | None, event: dict):
         sink(event)
 
 
-def _invoke_router_llm(llm, prompt: str, user_input: str) -> RoutingDecision:
-    msgs = [SystemMessage(content=prompt), HumanMessage(content=user_input)]
+def _prepare_router_runnable(llm):
+    if isinstance(llm, ChatGroq):
+        return llm.with_structured_output(
+            RoutingDecision,
+            method=settings.llm.groq_router_structured_method,
+            strict=settings.llm.groq_router_structured_strict,
+            include_raw=True,
+        )
+    if isinstance(llm, ChatGoogleGenerativeAI):
+        return llm.with_structured_output(RoutingDecision, include_raw=True)
     if hasattr(llm, "with_structured_output") and type(llm).__name__ != "MagicMock":
-        structured = llm.with_structured_output(RoutingDecision)
-        res = structured.invoke(msgs)
-        if isinstance(res, RoutingDecision):
-            return res
-    response = llm.invoke(msgs)
-    raw = str(response.content).strip().replace("```json", "").replace("```", "").strip()
-    data = json.loads(raw)
-    return RoutingDecision(**data)
+        return llm.with_structured_output(RoutingDecision, include_raw=True)
+    return llm
+
+
+def _parse_router_result(res, prompt: str, user_input: str, model_id: str) -> tuple[RoutingDecision, dict]:
+    prompt_text = f"{prompt}\n{user_input}"
+    if isinstance(res, dict) and ("parsed" in res or "raw" in res):
+        parsed = res.get("parsed")
+        raw = res.get("raw")
+        parsing_error = res.get("parsing_error")
+        if parsed is None:
+            if raw is not None and hasattr(raw, "content"):
+                raw_str = str(raw.content).strip().replace("```json", "").replace("```", "").strip()
+                parsed = RoutingDecision(**json.loads(raw_str))
+            else:
+                raise parsing_error or ValueError("Structured router returned empty decision.")
+        elif isinstance(parsed, dict):
+            parsed = RoutingDecision(**parsed)
+        usage = extract_token_usage(
+            raw,
+            prompt_text=prompt_text,
+            output_text=parsed.model_dump_json(),
+            model=model_id,
+        )
+        return parsed, usage
+
+    if isinstance(res, RoutingDecision):
+        usage = extract_token_usage(
+            None,
+            prompt_text=prompt_text,
+            output_text=res.model_dump_json(),
+            model=model_id,
+        )
+        return res, usage
+
+    raw_str = str(res.content).strip().replace("```json", "").replace("```", "").strip()
+    decision = RoutingDecision(**json.loads(raw_str))
+    usage = extract_token_usage(res, prompt_text=prompt_text, output_text=raw_str, model=model_id)
+    return decision, usage
+
+
+def _invoke_router_with_telemetry(llm, prompt: str, user_input: str, model_id: str) -> tuple[RoutingDecision, dict]:
+    msgs = [SystemMessage(content=prompt), HumanMessage(content=user_input)]
+    runnable = _prepare_router_runnable(llm)
+    res = runnable.invoke(msgs)
+    return _parse_router_result(res, prompt, user_input, model_id)
+
+
+async def _ainvoke_router_with_telemetry(
+    llm, prompt: str, user_input: str, model_id: str
+) -> tuple[RoutingDecision, dict]:
+    msgs = [SystemMessage(content=prompt), HumanMessage(content=user_input)]
+    runnable = _prepare_router_runnable(llm)
+    ainvoke_fn = getattr(runnable, "ainvoke", None)
+    if isinstance(runnable, Runnable) or inspect.iscoroutinefunction(ainvoke_fn) or type(ainvoke_fn).__name__ == "AsyncMock":
+        res = await runnable.ainvoke(msgs)
+    else:
+        res = runnable.invoke(msgs)
+    return _parse_router_result(res, prompt, user_input, model_id)
+
+
+def _invoke_router_llm(llm, prompt: str, user_input: str) -> RoutingDecision:
+    decision, _ = _invoke_router_with_telemetry(llm, prompt, user_input, settings.groq_model)
+    return decision
 
 
 def _build_routing_delta(
@@ -142,6 +209,7 @@ def _build_routing_delta(
     provider: str,
     new_errors: list[dict],
     config: RunnableConfig | None,
+    telemetry_entry: dict | None = None,
 ) -> dict:
     collaborate = d.collaborate and bool(d.next_agent) and d.next_agent != d.agent
     next_agent = d.next_agent if collaborate else None
@@ -166,6 +234,7 @@ def _build_routing_delta(
         "next_agent": next_agent,
         "provider": provider,
         "errors": new_errors,
+        "telemetry": [telemetry_entry] if telemetry_entry else [],
         "error": None,
     }
 
@@ -182,79 +251,127 @@ def _build_handoff_prompt(state: AgentState) -> str:
     )
 
 
-def router_node(state: AgentState, config: RunnableConfig | None = None) -> dict:
-    mode = state.get("agent_mode", "auto")
-    if mode in MANUAL_MODES:
-        logger.info(f"Manual mode selected: {mode}")
-        agent_map = _get_agent_registry()
-        _emit_from_config(config, {
-            "type": "route",
-            "agent": mode,
-            "agent_name": agent_map[mode][1],
-            "collaborate": False,
-            "next_agent": None,
-            "next_agent_name": None,
-            "reason": f"Manual mode: {mode}",
-        })
-        return {
-            "current_agent": mode,
-            "routing_reason": f"Manual mode: {mode}",
-            "collaborate": False,
-            "next_agent": None,
-            "error": None,
-        }
+def _manual_route_result(mode: str, config: RunnableConfig | None) -> dict:
+    logger.info(f"Manual mode selected: {mode}")
+    agent_map = _get_agent_registry()
+    _emit_from_config(config, {
+        "type": "route",
+        "agent": mode,
+        "agent_name": agent_map[mode][1],
+        "collaborate": False,
+        "next_agent": None,
+        "next_agent_name": None,
+        "reason": f"Manual mode: {mode}",
+    })
+    return {
+        "current_agent": mode,
+        "routing_reason": f"Manual mode: {mode}",
+        "collaborate": False,
+        "next_agent": None,
+        "telemetry": [],
+        "error": None,
+    }
 
-    prompt = COLLABORATE_PROMPT if mode == "collaborate" else ROUTE_PROMPT
-    try:
-        decision = _invoke_router_llm(_router_llm, prompt, state["user_input"])
-        return _build_routing_delta(decision, "groq", [], config)
-    except Exception as groq_err:
-        logger.warning(f"Groq routing failed: {groq_err} — falling back to Gemini")
-        _emit_from_config(config, {
-            "type": "status",
-            "status": "failover",
-            "from": "groq",
-            "to": "gemini",
-            "message": "Groq router unavailable — switching to Gemini...",
-        })
-        try:
-            decision = _invoke_router_llm(_router_gemini_llm, prompt, state["user_input"])
-            err_entry = {
+
+def _make_router_telemetry(provider: str, usage: dict | None, latency_ms: int, fallback_used: bool, success: bool) -> dict:
+    u = usage or {}
+    return {
+        "agent": "router",
+        "provider": provider,
+        "model": u.get("model") or (settings.groq_model if provider == "groq" else settings.gemini_model),
+        "latency_ms": latency_ms,
+        "fallback_used": fallback_used,
+        "success": success,
+        "input_tokens": int(u.get("input_tokens", 0)),
+        "output_tokens": int(u.get("output_tokens", 0)),
+        "total_tokens": int(u.get("total_tokens", 0)),
+        "tokens_estimated": bool(u.get("tokens_estimated", True)),
+        "cost_usd": float(u.get("cost_usd", 0.0)),
+    }
+
+
+def _routing_failure_result(groq_err: Exception, gem_err: Exception, latency_ms: int) -> dict:
+    return {
+        "current_agent": "",
+        "routing_reason": "Routing failed on both Groq and Gemini",
+        "collaborate": False,
+        "next_agent": None,
+        "provider": "none",
+        "step1_status": "error",
+        "agent_output": "⚠️ Routing failed: both Groq and Gemini routing providers are unavailable.",
+        "telemetry": [_make_router_telemetry("none", None, latency_ms, fallback_used=True, success=False)],
+        "errors": [
+            {
                 "agent": "orchestrator",
                 "provider": "groq",
                 "error": str(groq_err),
                 "fallback": "gemini",
-                "resolved": True,
-            }
-            return _build_routing_delta(decision, "gemini", [err_entry], config)
-        except Exception as gem_err:
-            logger.error(f"Gemini routing fallback failed: {gem_err}")
-            return {
-                "current_agent": "",
-                "routing_reason": "Routing failed on both Groq and Gemini",
-                "collaborate": False,
-                "next_agent": None,
-                "provider": "none",
-                "step1_status": "error",
-                "agent_output": "⚠️ Routing failed: both Groq and Gemini routing providers are unavailable.",
-                "errors": [
-                    {
-                        "agent": "orchestrator",
-                        "provider": "groq",
-                        "error": str(groq_err),
-                        "fallback": "gemini",
-                        "resolved": False,
-                    },
-                    {
-                        "agent": "orchestrator",
-                        "provider": "gemini",
-                        "error": str(gem_err),
-                        "fallback": "",
-                        "resolved": False,
-                    },
-                ],
-                "error": f"Groq: {groq_err} | Gemini: {gem_err}",
-            }
+                "resolved": False,
+            },
+            {
+                "agent": "orchestrator",
+                "provider": "gemini",
+                "error": str(gem_err),
+                "fallback": "",
+                "resolved": False,
+            },
+        ],
+        "error": f"Groq: {groq_err} | Gemini: {gem_err}",
+    }
+
+
+def router_node(state: AgentState, config: RunnableConfig | None = None) -> dict:
+    mode = state.get("agent_mode", "auto")
+    if mode in MANUAL_MODES:
+        return _manual_route_result(mode, config)
+
+    prompt = COLLABORATE_PROMPT if mode == "collaborate" else ROUTE_PROMPT
+    breaker = get_groq_circuit_breaker()
+    t0 = time.perf_counter()
+    groq_err: Exception | None = None
+
+    if breaker.allow_request():
+        try:
+            decision, usage = _invoke_router_with_telemetry(
+                _router_llm, prompt, state["user_input"], settings.groq_model
+            )
+            breaker.record_success()
+            lat = int((time.perf_counter() - t0) * 1000)
+            telem = _make_router_telemetry("groq", usage, lat, fallback_used=False, success=True)
+            return _build_routing_delta(decision, "groq", [], config, telemetry_entry=telem)
+        except Exception as exc:
+            breaker.record_failure()
+            groq_err = exc
+            logger.warning(f"Groq routing failed: {groq_err} — falling back to Gemini")
+    else:
+        groq_err = RuntimeError("Groq circuit breaker is open")
+        logger.warning("Groq circuit breaker OPEN — routing directly to Gemini fallback")
+
+    _emit_from_config(config, {
+        "type": "status",
+        "status": "failover",
+        "from": "groq",
+        "to": "gemini",
+        "message": "Groq router unavailable — switching to Gemini...",
+    })
+    try:
+        decision, usage = _invoke_router_with_telemetry(
+            _router_gemini_llm, prompt, state["user_input"], settings.gemini_model
+        )
+        lat = int((time.perf_counter() - t0) * 1000)
+        telem = _make_router_telemetry("gemini", usage, lat, fallback_used=True, success=True)
+        err_entry = {
+            "agent": "orchestrator",
+            "provider": "groq",
+            "error": str(groq_err),
+            "fallback": "gemini",
+            "resolved": True,
+        }
+        return _build_routing_delta(decision, "gemini", [err_entry], config, telemetry_entry=telem)
+    except Exception as gem_err:
+        logger.error(f"Gemini routing fallback failed: {gem_err}")
+        lat = int((time.perf_counter() - t0) * 1000)
+        return _routing_failure_result(groq_err, gem_err, lat)
 
 
 async def _load_agent_context(
@@ -302,6 +419,67 @@ def _call_agent_chat(agent, prompt: str, semantic_context: str, sink, timezone: 
     return _run_traced(prompt)
 
 
+def _should_use_native_async(agent) -> bool:
+    if not hasattr(agent, "achat"):
+        return False
+    cls = type(agent)
+    # Respect sync-only subclasses/mocks that override chat() or chat_stream() without achat()
+    if "chat" in cls.__dict__ and "achat" not in cls.__dict__:
+        return False
+    if "chat" in getattr(agent, "__dict__", {}) and "achat" not in getattr(agent, "__dict__", {}):
+        return False
+    return True
+
+
+async def _acall_agent_chat(agent, prompt: str, semantic_context: str, sink, timezone: str | None, step_num: int) -> str:
+    params = inspect.signature(agent.achat).parameters
+    kwargs: dict = {}
+    if "semantic_context" in params:
+        kwargs["semantic_context"] = semantic_context
+    if "event_sink" in params:
+        kwargs["event_sink"] = sink
+    if "timezone" in params:
+        kwargs["timezone"] = timezone
+    if "step_num" in params:
+        kwargs["step_num"] = step_num
+    return await agent.achat(prompt, **kwargs)
+
+
+def _make_agent_telemetry(
+    agent, prompt: str, reply: str, latency_ms: int, new_errors: list[dict], success: bool
+) -> dict:
+    provider = getattr(agent, "last_provider", "groq") or "groq"
+    model_id = settings.groq_model if provider == "groq" else settings.gemini_model
+    tu = getattr(agent, "token_usage", None)
+    if isinstance(tu, dict) and tu.get("total_tokens", 0) > 0:
+        in_tok = int(tu.get("input_tokens", 0))
+        out_tok = int(tu.get("output_tokens", 0))
+        tot_tok = int(tu.get("total_tokens", in_tok + out_tok))
+        est_flag = bool(tu.get("tokens_estimated", False))
+        cost_usd = float(tu.get("cost_usd", 0.0))
+    else:
+        usage = extract_token_usage(None, prompt_text=prompt, output_text=reply, model=model_id)
+        in_tok = usage["input_tokens"]
+        out_tok = usage["output_tokens"]
+        tot_tok = usage["total_tokens"]
+        est_flag = usage["tokens_estimated"]
+        cost_usd = usage["cost_usd"]
+    fallback_used = provider == "gemini" or any(e.get("fallback") == "gemini" for e in new_errors)
+    return {
+        "agent": getattr(agent, "agent_key", "agent"),
+        "provider": provider,
+        "model": model_id,
+        "latency_ms": latency_ms,
+        "fallback_used": fallback_used,
+        "success": success,
+        "input_tokens": in_tok,
+        "output_tokens": out_tok,
+        "total_tokens": tot_tok,
+        "tokens_estimated": est_flag,
+        "cost_usd": cost_usd,
+    }
+
+
 async def _run_agent(
     agent_class,
     state: AgentState,
@@ -338,17 +516,30 @@ async def _run_agent(
     if raw_sink is not None:
         _thread_sink({"type": "step_start", "step": step_num, "agent": agent.agent_key, "agent_name": label})
 
+    t0 = time.perf_counter()
     try:
-        reply = await asyncio.to_thread(
-            _call_agent_chat,
-            agent,
-            prompt,
-            semantic_context,
-            _thread_sink if raw_sink is not None else None,
-            timezone,
-            step_num,
-        )
+        if _should_use_native_async(agent):
+            reply = await _acall_agent_chat(
+                agent,
+                prompt,
+                semantic_context,
+                _thread_sink if raw_sink is not None else None,
+                timezone,
+                step_num,
+            )
+        else:
+            # Legacy sync-only fakes/subclasses are offloaded to a worker thread.
+            reply = await asyncio.to_thread(
+                _call_agent_chat,
+                agent,
+                prompt,
+                semantic_context,
+                _thread_sink if raw_sink is not None else None,
+                timezone,
+                step_num,
+            )
     except Exception as exc:
+        latency_ms = int((time.perf_counter() - t0) * 1000)
         logger.error(f"Agent {label} execution failed: {exc}")
         new_errors = list(getattr(agent, "errors", []) or [])
         if not new_errors:
@@ -359,13 +550,16 @@ async def _run_agent(
                 "fallback": "",
                 "resolved": False,
             })
+        telem = _make_agent_telemetry(agent, prompt, "", latency_ms, new_errors, success=False)
         return {
             "error": str(exc),
             "errors": new_errors,
+            "telemetry": [telem],
             "step1_status": "error",
             "agent_output": "⚠️ Agent execution failed.",
         }
 
+    latency_ms = int((time.perf_counter() - t0) * 1000)
     await save_hot_memory(user_id, session_id, agent.agent_key, agent.history)
 
     new_actions = list(getattr(agent, "actions", []) or [])
@@ -378,6 +572,7 @@ async def _run_agent(
         })
     new_errors = list(getattr(agent, "errors", []) or [])
     new_pending = list(getattr(agent, "pending_actions", []) or [])
+    telem = _make_agent_telemetry(agent, prompt, reply, latency_ms, new_errors, success=True)
 
     if raw_sink is not None:
         _thread_sink({"type": "step_end", "step": step_num, "agent": agent.agent_key, "reply": reply})
@@ -392,6 +587,7 @@ async def _run_agent(
             "actions": new_actions,
             "errors": new_errors,
             "pending_actions": new_pending,
+            "telemetry": [telem],
         }
 
     if new_pending:
@@ -411,6 +607,7 @@ async def _run_agent(
         "actions": new_actions,
         "errors": new_errors,
         "pending_actions": new_pending,
+        "telemetry": [telem],
     }
 
 
@@ -464,7 +661,57 @@ def should_collaborate(state: AgentState) -> Literal["collaborate", "end"]:
 
 
 async def router_async_node(state: AgentState, config: RunnableConfig | None = None) -> dict:
-    return await asyncio.to_thread(router_node, state, config)
+    mode = state.get("agent_mode", "auto")
+    if mode in MANUAL_MODES:
+        return _manual_route_result(mode, config)
+
+    prompt = COLLABORATE_PROMPT if mode == "collaborate" else ROUTE_PROMPT
+    breaker = get_groq_circuit_breaker()
+    t0 = time.perf_counter()
+    groq_err: Exception | None = None
+
+    if breaker.allow_request():
+        try:
+            decision, usage = await _ainvoke_router_with_telemetry(
+                _router_llm, prompt, state["user_input"], settings.groq_model
+            )
+            breaker.record_success()
+            lat = int((time.perf_counter() - t0) * 1000)
+            telem = _make_router_telemetry("groq", usage, lat, fallback_used=False, success=True)
+            return _build_routing_delta(decision, "groq", [], config, telemetry_entry=telem)
+        except Exception as exc:
+            breaker.record_failure()
+            groq_err = exc
+            logger.warning(f"Groq routing failed: {groq_err} — falling back to Gemini")
+    else:
+        groq_err = RuntimeError("Groq circuit breaker is open")
+        logger.warning("Groq circuit breaker OPEN — routing directly to Gemini fallback")
+
+    _emit_from_config(config, {
+        "type": "status",
+        "status": "failover",
+        "from": "groq",
+        "to": "gemini",
+        "message": "Groq router unavailable — switching to Gemini...",
+    })
+    try:
+        decision, usage = await _ainvoke_router_with_telemetry(
+            _router_gemini_llm, prompt, state["user_input"], settings.gemini_model
+        )
+        lat = int((time.perf_counter() - t0) * 1000)
+        telem = _make_router_telemetry("gemini", usage, lat, fallback_used=True, success=True)
+        err_entry = {
+            "agent": "orchestrator",
+            "provider": "groq",
+            "error": str(groq_err),
+            "fallback": "gemini",
+            "resolved": True,
+        }
+        return _build_routing_delta(decision, "gemini", [err_entry], config, telemetry_entry=telem)
+    except Exception as gem_err:
+        logger.error(f"Gemini routing fallback failed: {gem_err}")
+        lat = int((time.perf_counter() - t0) * 1000)
+        return _routing_failure_result(groq_err, gem_err, lat)
 
 
 def build_graph():
@@ -531,6 +778,7 @@ def _initial_state(
         "actions": [],
         "errors": [],
         "pending_actions": [],
+        "telemetry": [],
         "error": None,
     }
 
