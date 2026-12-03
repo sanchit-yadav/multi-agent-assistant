@@ -108,12 +108,30 @@ def _embed_text(text: str) -> list[float]:
     return list(embedding_obj.values)
 
 
+_ORIG_EMBED_TEXT = _embed_text
+
+
+async def _aembed_text(text: str) -> list[float]:
+    if _embed_text is not _ORIG_EMBED_TEXT:
+        return _embed_text(text)
+    from google.genai import types
+
+    client = _get_genai_client()
+    result = await client.aio.models.embed_content(
+        model=settings.gemini_embedding_model,
+        contents=text,
+        config=types.EmbedContentConfig(output_dimensionality=settings.qdrant_vector_size),
+    )
+    [embedding_obj] = result.embeddings
+    return list(embedding_obj.values)
+
+
 async def store_memory(user_id: str, agent: str, session_id: str, text: str):
     if not user_id or not text or not text.strip():
         return
     try:
         capped = text[:settings.qdrant.store_max_chars]
-        embedding = await asyncio.wait_for(asyncio.to_thread(_embed_text, capped), timeout=settings.qdrant.op_timeout)
+        embedding = await asyncio.wait_for(_aembed_text(capped), timeout=settings.qdrant.op_timeout)
         from qdrant_client.models import PointStruct
 
         pid = str(uuid.uuid4())
@@ -145,7 +163,7 @@ async def search_memory(user_id: str, agent: str, query: str, limit: int | None 
     lim = limit if limit is not None else settings.qdrant.search_limit
     try:
         embedding = await asyncio.wait_for(
-            asyncio.to_thread(_embed_text, query[:settings.qdrant.query_max_chars]),
+            _aembed_text(query[:settings.qdrant.query_max_chars]),
             timeout=settings.qdrant.op_timeout,
         )
         from qdrant_client.models import FieldCondition, Filter, MatchValue
