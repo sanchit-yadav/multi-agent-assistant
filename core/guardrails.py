@@ -1,8 +1,10 @@
 import re
 from datetime import datetime
 
-MAX_MESSAGE_LENGTH = 4000
-MIN_MESSAGE_LENGTH = 1
+from core.config import settings
+
+MAX_MESSAGE_LENGTH = settings.guardrails.max_message_length
+MIN_MESSAGE_LENGTH = 1  # rule0-allow: non-empty prompt lower bound
 
 # Heuristic prompt-override patterns (never relied upon as a security boundary;
 # real safety is enforced via server-side permissions and explicit user approvals).
@@ -46,10 +48,11 @@ def validate_user_input(message: str) -> tuple[bool, str, str]:
     if len(cleaned) < MIN_MESSAGE_LENGTH:
         return False, "", "⚠️ Message is empty. Please type a question or request."
 
-    if len(cleaned) > MAX_MESSAGE_LENGTH:
+    max_len = settings.guardrails.max_message_length
+    if len(cleaned) > max_len:
         return False, "", (
             f"⚠️ Message too long ({len(cleaned)} chars). "
-            f"Please keep it under {MAX_MESSAGE_LENGTH} characters."
+            f"Please keep it under {max_len} characters."
         )
 
     if _looks_like_injection(cleaned):
@@ -67,13 +70,14 @@ def validate_user_input(message: str) -> tuple[bool, str, str]:
     return True, cleaned, ""
 
 
-def redact_pii(text: str, max_len: int = 120) -> str:
+def redact_pii(text: str, max_len: int | None = None) -> str:
     if not text:
         return ""
+    limit = max_len if max_len is not None else settings.guardrails.pii_redact_max_len
     masked = EMAIL_RE.sub("[redacted-email]", text)
     masked = SECRET_RE.sub("[redacted-secret]", masked)
     masked = re.sub(r"(?<!\w)(?:\+?\d{1,3}[\s.-]?)?\(?\d{3}\)?[\s.-]?\d{3}[\s.-]?\d{4}(?!\w)", "[redacted-phone]", masked)
-    return masked[:max_len]
+    return masked[:limit]
 
 
 def validate_email_address(email: str) -> bool:

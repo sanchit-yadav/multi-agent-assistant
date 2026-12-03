@@ -74,7 +74,7 @@ def trace_request(name: str, user_id: str, session_id: str, input_text: str = ""
         yield None
         return
 
-    safe_input = redact_pii(input_text, max_len=500)
+    safe_input = redact_pii(input_text, max_len=settings.telemetry_input_max_len)
     stack = ExitStack()
     obs = None
     try:
@@ -98,7 +98,7 @@ def trace_agent_call(agent_name: str):
             lf = get_langfuse()
             start = time.perf_counter()
             raw_msg = args[1] if len(args) > 1 else kwargs.get("user_message", "")
-            safe_input = redact_pii(str(raw_msg), max_len=500)
+            safe_input = redact_pii(str(raw_msg), max_len=settings.telemetry_input_max_len)
             if lf is None:
                 result = func(*args, **kwargs)
                 latency_ms = int((time.perf_counter() - start) * 1000)
@@ -113,13 +113,13 @@ def trace_agent_call(agent_name: str):
                         result = func(*args, **kwargs)
                         latency_ms = int((time.perf_counter() - start) * 1000)
                         span.update(
-                            output=redact_pii(str(result), max_len=500),
+                            output=redact_pii(str(result), max_len=settings.telemetry_input_max_len),
                             metadata={"latency_ms": latency_ms},
                         )
                         logger.debug(f"{agent_name} responded in {latency_ms}ms")
                         return result
                     except Exception as exc:
-                        span.update(output=redact_pii(str(exc), max_len=240), metadata={"error": True})
+                        span.update(output=redact_pii(str(exc), max_len=settings.telemetry_error_max_len), metadata={"error": True})
                         raise
             except Exception:
                 raise
@@ -138,9 +138,9 @@ def check_models_live() -> dict[str, str]:
         groq = ChatGroq(
             api_key=settings.groq_api_key,
             model=settings.groq_model,
-            temperature=0,
-            max_tokens=16,
-            timeout=10.0,
+            temperature=settings.telemetry_probe_temperature,
+            max_tokens=settings.telemetry_probe_max_tokens,
+            timeout=settings.telemetry_probe_timeout_seconds,
         )
         groq.invoke("Reply OK")
         status["groq"] = "ok"
@@ -153,9 +153,9 @@ def check_models_live() -> dict[str, str]:
         gemini = ChatGoogleGenerativeAI(
             model=settings.gemini_model,
             google_api_key=settings.gemini_api_key,
-            temperature=0,
-            max_output_tokens=16,
-            timeout=10.0,
+            temperature=settings.telemetry_probe_temperature,
+            max_output_tokens=settings.telemetry_probe_max_tokens,
+            timeout=settings.telemetry_probe_timeout_seconds,
         )
         gemini.invoke("Reply OK")
         status["gemini"] = "ok"

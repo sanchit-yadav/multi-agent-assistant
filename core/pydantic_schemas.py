@@ -1,11 +1,14 @@
 import math
+import re
 from datetime import datetime
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator
 
-ALLOWED_OVERPASS_CATEGORIES = ("tourism", "amenity", "leisure", "shop", "historic", "natural")
-SESSION_ID_PATTERN = r"^[A-Za-z0-9_-]{1,64}$"
+from core.config import settings
+
+ALLOWED_OVERPASS_CATEGORIES = settings.maps.allowed_categories
+SESSION_ID_PATTERN = settings.auth.session_id_pattern
 
 
 class RoutingDecision(BaseModel):
@@ -38,8 +41,16 @@ class EmailSendAction(BaseModel):
 
 class EmailReadAction(BaseModel):
     action:      Literal["read"]
-    max_results: int = Field(default=5, ge=1, le=20)
+    max_results: int = Field(default_factory=lambda: settings.google.gmail_default_max_results)
     query:       str = ""
+
+    @field_validator("max_results")
+    @classmethod
+    def validate_max_results(cls, v):
+        cap = settings.google.gmail_max_results_cap
+        if v < 1 or v > cap:
+            raise ValueError(f"max_results must be 1-{cap}, got: {v}")
+        return v
 
 
 class EmailDetailAction(BaseModel):
@@ -91,8 +102,9 @@ class CalendarCreateAction(BaseModel):
     @field_validator("duration_hours")
     @classmethod
     def validate_duration(cls, v):
-        if v < 1 or v > 24:
-            raise ValueError(f"Duration must be 1-24 hours, got: {v}")
+        max_h = settings.google.calendar_max_duration_hours
+        if v < 1 or v > max_h:
+            raise ValueError(f"Duration must be 1-{max_h} hours, got: {v}")
         return v
 
     @field_validator("timezone")
@@ -110,13 +122,14 @@ class CalendarCreateAction(BaseModel):
 
 class CalendarListAction(BaseModel):
     action:     Literal["list"]
-    days_ahead: int = 7
+    days_ahead: int = Field(default_factory=lambda: settings.google.calendar_default_days_ahead)
 
     @field_validator("days_ahead")
     @classmethod
     def validate_days(cls, v):
-        if v < 1 or v > 90:
-            raise ValueError(f"days_ahead must be 1-90, got: {v}")
+        max_days = settings.google.calendar_max_days_ahead
+        if v < 1 or v > max_days:
+            raise ValueError(f"days_ahead must be 1-{max_days}, got: {v}")
         return v
 
 
@@ -136,7 +149,15 @@ class TravelNearby(BaseModel):
     action:   Literal["nearby"]
     lat:      float | str
     lon:      float | str
-    category: Literal["tourism", "amenity", "leisure", "shop", "historic", "natural"] = "tourism"
+    category: str = "tourism"
+
+    @field_validator("category")
+    @classmethod
+    def validate_category(cls, v):
+        allowed = settings.maps.allowed_categories
+        if v not in allowed:
+            raise ValueError(f"Category must be one of {allowed}, got: {v}")
+        return v
 
     @field_validator("lat")
     @classmethod
@@ -166,8 +187,15 @@ class ChatRequest(BaseModel):
 
     message:    str
     agent_mode: Literal["auto", "collaborate", "email", "research", "calendar", "travel"] = "auto"
-    session_id: str = Field(default="default", pattern=SESSION_ID_PATTERN)
+    session_id: str = "default"
     timezone:   str | None = None
+
+    @field_validator("session_id")
+    @classmethod
+    def session_id_valid(cls, v):
+        if not re.fullmatch(settings.auth.session_id_pattern, v):
+            raise ValueError("Invalid session_id format")
+        return v
 
     @field_validator("message")
     @classmethod
@@ -175,8 +203,9 @@ class ChatRequest(BaseModel):
         s = v.strip()
         if not s:
             raise ValueError("Message cannot be empty")
-        if len(s) > 4000:
-            raise ValueError("Message too long (max 4000 chars)")
+        max_len = settings.guardrails.max_message_length
+        if len(s) > max_len:
+            raise ValueError(f"Message too long (max {max_len} chars)")
         return s
 
     @field_validator("timezone")
@@ -234,3 +263,52 @@ class HealthResponse(BaseModel):
     status:   str
     env:      str
     services: dict
+
+
+class AgentMetaOut(BaseModel):
+    key:         str
+    label:       str
+    icon:        str
+    description: str
+
+
+class ModelsMetaOut(BaseModel):
+    groq_model:             str
+    gemini_model:           str
+    gemini_embedding_model: str
+
+
+class LimitsMetaOut(BaseModel):
+    max_message_length:        int
+    ui_max_messages:           int
+    rate_limit_max_per_hour:   int
+    rate_limit_window_seconds: int
+    pagination_default_limit:  int
+    pagination_max_limit:      int
+    pending_action_ttl_minutes: int
+
+
+class FeaturesMetaOut(BaseModel):
+    demo_mode:          bool
+    guest_demo_enabled: bool
+
+
+class LinksMetaOut(BaseModel):
+    github_url:   str = ""
+    linkedin_url: str = ""
+    contact_url:  str = ""
+
+
+class MetaResponse(BaseModel):
+    app_name:         str
+    app_description:  str
+    app_version:      str
+    app_tagline:      str
+    agents:           list[AgentMetaOut]
+    modes:            list[str]
+    timezones:        list[str]
+    default_timezone: str
+    models:           ModelsMetaOut
+    limits:           LimitsMetaOut
+    features:         FeaturesMetaOut
+    links:            LinksMetaOut

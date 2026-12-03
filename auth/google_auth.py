@@ -5,14 +5,15 @@ from google.auth.transport.requests import Request
 from google.oauth2.credentials import Credentials
 from google_auth_oauthlib.flow import InstalledAppFlow
 
-GMAIL_SEND_SCOPES = ["https://www.googleapis.com/auth/gmail.send"]
-GMAIL_READ_SCOPES = ["https://www.googleapis.com/auth/gmail.readonly"]
-CALENDAR_SCOPES   = ["https://www.googleapis.com/auth/calendar.events"]
+from core.config import settings
+
+GMAIL_SEND_SCOPES = settings.google.gmail_send_scopes
+GMAIL_READ_SCOPES = settings.google.gmail_read_scopes
+CALENDAR_SCOPES   = settings.google.calendar_scopes
 SCOPES            = GMAIL_SEND_SCOPES + GMAIL_READ_SCOPES + CALENDAR_SCOPES
 
-BASE_DIR   = os.path.dirname(os.path.abspath(__file__))
-TOKEN_PATH = os.path.join(BASE_DIR, "token.json")
-CREDS_PATH = os.path.join(BASE_DIR, "credentials.json")
+TOKEN_PATH = settings.google.token_path
+CREDS_PATH = settings.google.credentials_path
 
 
 class GoogleAuthError(RuntimeError):
