@@ -68,23 +68,23 @@ async def _check_postgres_and_migrations() -> tuple[str, str, str]:
 
 
 def _check_supabase_jwks(s: Settings) -> CheckResult:
-    jwks_url = s.supabase_jwks_url.strip()
-    if not jwks_url and s.supabase_url.strip():
-        jwks_url = f"{s.supabase_url.rstrip('/')}/auth/v1/.well-known/jwks.json"
+    auth_cfg = s.auth
+    jwks_url = auth_cfg.resolved_supabase_jwks_url
     if not jwks_url:
         return CheckResult("SUPABASE_JWKS", "pass", "Not configured yet (skipped until Phase 3)")
     try:
         resp = httpx.get(jwks_url, timeout=s.retention.probe_timeout_seconds)
         resp.raise_for_status()
         body = resp.json()
-        if not isinstance(body.get("keys"), list):
+        keys = body.get("keys")
+        if not isinstance(keys, list) or len(keys) == 0:
             return CheckResult(
                 "SUPABASE_JWKS",
                 "fail",
-                "JWKS JSON missing 'keys' array",
+                "JWKS JSON missing non-empty 'keys' array",
                 "Verify SUPABASE_URL / SUPABASE_JWKS_URL points to your Supabase project auth JWKS endpoint.",
             )
-        return CheckResult("SUPABASE_JWKS", "pass", f"Reachable ({len(body['keys'])} keys)")
+        return CheckResult("SUPABASE_JWKS", "pass", f"Reachable ({len(keys)} keys)")
     except Exception as exc:
         return CheckResult(
             "SUPABASE_JWKS",
@@ -92,6 +92,55 @@ def _check_supabase_jwks(s: Settings) -> CheckResult:
             f"Unreachable ({exc})",
             "Check network access and verify SUPABASE_URL / SUPABASE_JWKS_URL.",
         )
+
+
+def _check_supabase_config(s: Settings) -> list[CheckResult]:
+    checks: list[CheckResult] = []
+    auth_cfg = s.auth
+    if not (
+        auth_cfg.supabase_url.strip()
+        or auth_cfg.supabase_jwks_url.strip()
+        or auth_cfg.supabase_jwt_secret.strip()
+    ):
+        checks.append(CheckResult("SUPABASE_JWKS", "pass", "Not configured yet (skipped)"))
+        return checks
+
+    if s.is_production and auth_cfg.supabase_url.strip() and not auth_cfg.supabase_url.strip().startswith("https://"):
+        supa_ex = (Settings.model_fields["supabase_url"].json_schema_extra or {}).get("example", "")
+        checks.append(
+            CheckResult(
+                "SUPABASE_URL",
+                "fail",
+                "SUPABASE_URL must use HTTPS in production",
+                f"Copy the Project URL from Supabase Dashboard -> Settings -> API (example: {supa_ex}).",
+            )
+        )
+
+    anon = auth_cfg.supabase_anon_key.strip()
+    srv = auth_cfg.supabase_service_role_key.strip()
+    if anon and srv and anon == srv:
+        checks.append(
+            CheckResult(
+                "SUPABASE_SERVICE_ROLE_KEY",
+                "fail",
+                "SUPABASE_SERVICE_ROLE_KEY matches SUPABASE_ANON_KEY",
+                "Set SUPABASE_SERVICE_ROLE_KEY to the backend-only secret key, never the public anon key.",
+            )
+        )
+    elif not srv:
+        checks.append(
+            CheckResult(
+                "SUPABASE_SERVICE_ROLE_KEY",
+                "warn",
+                "Not set (DELETE /account cannot remove Supabase Auth user)",
+                "Copy service_role secret key from Supabase Dashboard -> Settings -> API into backend .env only.",
+            )
+        )
+    else:
+        checks.append(CheckResult("SUPABASE_SERVICE_ROLE_KEY", "pass", "Configured separately from anon key (redacted)"))
+
+    checks.append(_check_supabase_jwks(s))
+    return checks
 
 
 def _looks_placeholder(val: str) -> bool:
@@ -174,7 +223,7 @@ async def run_doctor_async(settings_obj: Settings | None = None, check_models: b
             )
         )
 
-    results.append(_check_supabase_jwks(settings_obj))
+    results.extend(_check_supabase_config(settings_obj))
 
     if check_models:
         model_res = check_models_live()
