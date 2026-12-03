@@ -128,6 +128,7 @@ class AuthSettings(BaseModel):
     app_secret_key: str
     demo_mode: bool
     allow_public_demo: bool
+    demo_token_ttl_seconds: int
     user_tokens: str
     owner_user_id: str
     trusted_proxies: str
@@ -135,10 +136,33 @@ class AuthSettings(BaseModel):
     action_id_pattern: str
     supabase_url: str
     supabase_anon_key: str
+    supabase_service_role_key: str
     supabase_jwks_url: str
     supabase_jwt_audience: str
     supabase_jwt_issuer: str
     supabase_jwt_secret: str
+    supabase_jwt_algorithms: list[str]
+    supabase_jwks_cache_ttl_seconds: int
+    supabase_jwks_timeout_seconds: float
+    supabase_jwks_cooldown_seconds: int
+    supabase_jwt_leeway_seconds: int
+    supabase_required_claims: list[str]
+
+    @property
+    def resolved_supabase_jwks_url(self) -> str:
+        if self.supabase_jwks_url.strip():
+            return self.supabase_jwks_url.strip()
+        if self.supabase_url.strip():
+            return f"{self.supabase_url.rstrip('/')}/auth/v1/.well-known/jwks.json"
+        return ""
+
+    @property
+    def resolved_supabase_jwt_issuer(self) -> str:
+        if self.supabase_jwt_issuer.strip():
+            return self.supabase_jwt_issuer.strip()
+        if self.supabase_url.strip():
+            return f"{self.supabase_url.rstrip('/')}/auth/v1"
+        return ""
 
 
 class LLMSettings(BaseModel):
@@ -169,6 +193,7 @@ class LLMSettings(BaseModel):
 
 class RateLimitSettings(BaseModel):
     max_requests_per_hour: int
+    guest_demo_max_per_hour: int
     window_seconds: int
     pagination_default_limit: int
     pagination_max_limit: int
@@ -404,6 +429,12 @@ class Settings(BaseSettings):
         default=True,
         json_schema_extra=_meta("auth", example="true", impact="Allows POST /auth/demo guest sessions when demo_mode=true"),
     )
+    demo_token_ttl_seconds: int = Field(
+        default=3600,
+        ge=60,
+        le=86400,
+        json_schema_extra=_meta("auth", example="3600", impact="Guest demo HMAC token lifetime in seconds"),
+    )
     user_tokens: str = Field(
         default="",
         json_schema_extra=_meta("auth", secret=True, example='{"tok-1":"owner-1"}', impact="JSON or CSV user_id:token map for API access"),
@@ -447,6 +478,42 @@ class Settings(BaseSettings):
     supabase_jwt_secret: str = Field(
         default="",
         json_schema_extra=_meta("auth", secret=True, example="", impact="Optional HS256 JWT verification secret (prefer JWKS)"),
+    )
+    supabase_service_role_key: str = Field(
+        default="",
+        json_schema_extra=_meta("auth", secret=True, example="", impact="Backend-only Supabase service_role key for DELETE /account auth deletion"),
+    )
+    supabase_jwt_algorithms: str = Field(
+        default="RS256,ES256,HS256",
+        json_schema_extra=_meta("auth", example="RS256,ES256,HS256", impact="Allowed JWS signing algorithms when verifying Supabase JWTs"),
+    )
+    supabase_jwks_cache_ttl_seconds: int = Field(
+        default=300,
+        ge=10,
+        le=86400,
+        json_schema_extra=_meta("auth", example="300", impact="JWKS public key cache TTL in seconds"),
+    )
+    supabase_jwks_timeout_seconds: float = Field(
+        default=5.0,
+        gt=0,
+        le=30.0,
+        json_schema_extra=_meta("auth", example="5.0", impact="HTTP timeout for JWKS fetch and Supabase Admin requests"),
+    )
+    supabase_jwks_cooldown_seconds: int = Field(
+        default=30,
+        ge=1,
+        le=300,
+        json_schema_extra=_meta("auth", example="30", impact="Minimum seconds between JWKS force-refreshes on unknown kid"),
+    )
+    supabase_jwt_leeway_seconds: int = Field(
+        default=30,
+        ge=0,
+        le=300,
+        json_schema_extra=_meta("auth", example="30", impact="Clock skew leeway seconds accepted on JWT exp checks"),
+    )
+    supabase_required_claims: str = Field(
+        default="sub,exp,iss,aud",
+        json_schema_extra=_meta("auth", example="sub,exp,iss,aud", impact="Comma-separated JWT claims mandatory on every Supabase token"),
     )
 
     # ── LLM Providers & Agent Budgets ─────────────────────────────────────────
@@ -576,6 +643,12 @@ class Settings(BaseSettings):
         default=50,
         ge=1,
         json_schema_extra=_meta("rate_limits", example="50", impact="Per-user and per-IP request cap per window"),
+    )
+    guest_demo_max_per_hour: int = Field(
+        default=10,
+        ge=1,
+        le=1000,
+        json_schema_extra=_meta("rate_limits", example="10", impact="Per-IP hourly cap on POST /auth/demo guest session creation"),
     )
     rate_limit_window_seconds: int = Field(
         default=3600,
@@ -1052,6 +1125,12 @@ class Settings(BaseSettings):
             raise ConfigError("POSTGRES_PASSWORD / DATABASE_URL must not use default 'agent' password outside development.")
         if self.allow_public_demo and not self.demo_mode:
             raise ConfigError("ALLOW_PUBLIC_DEMO cannot be enabled when DEMO_MODE=false outside development.")
+        if (
+            self.supabase_anon_key.strip()
+            and self.supabase_service_role_key.strip()
+            and self.supabase_anon_key.strip() == self.supabase_service_role_key.strip()
+        ):
+            raise ConfigError("SUPABASE_SERVICE_ROLE_KEY must never match SUPABASE_ANON_KEY.")
 
     @property
     def app(self) -> AppSettings:
@@ -1092,6 +1171,7 @@ class Settings(BaseSettings):
             app_secret_key=self.app_secret_key,
             demo_mode=self.demo_mode,
             allow_public_demo=self.allow_public_demo,
+            demo_token_ttl_seconds=self.demo_token_ttl_seconds,
             user_tokens=self.user_tokens,
             owner_user_id=self.owner_user_id,
             trusted_proxies=self.trusted_proxies,
@@ -1099,10 +1179,17 @@ class Settings(BaseSettings):
             action_id_pattern=self.action_id_pattern,
             supabase_url=self.supabase_url,
             supabase_anon_key=self.supabase_anon_key,
+            supabase_service_role_key=self.supabase_service_role_key,
             supabase_jwks_url=self.supabase_jwks_url,
             supabase_jwt_audience=self.supabase_jwt_audience,
             supabase_jwt_issuer=self.supabase_jwt_issuer,
             supabase_jwt_secret=self.supabase_jwt_secret,
+            supabase_jwt_algorithms=[a.strip() for a in self.supabase_jwt_algorithms.split(",") if a.strip()],
+            supabase_jwks_cache_ttl_seconds=self.supabase_jwks_cache_ttl_seconds,
+            supabase_jwks_timeout_seconds=self.supabase_jwks_timeout_seconds,
+            supabase_jwks_cooldown_seconds=self.supabase_jwks_cooldown_seconds,
+            supabase_jwt_leeway_seconds=self.supabase_jwt_leeway_seconds,
+            supabase_required_claims=[c.strip() for c in self.supabase_required_claims.split(",") if c.strip()],
         )
 
     @property
@@ -1137,6 +1224,7 @@ class Settings(BaseSettings):
     def rate_limit(self) -> RateLimitSettings:
         return RateLimitSettings(
             max_requests_per_hour=self.rate_limit_max_per_hour,
+            guest_demo_max_per_hour=self.guest_demo_max_per_hour,
             window_seconds=self.rate_limit_window_seconds,
             pagination_default_limit=self.pagination_default_limit,
             pagination_max_limit=self.pagination_max_limit,

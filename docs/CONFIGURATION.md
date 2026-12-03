@@ -29,6 +29,7 @@
 | `APP_SECRET_KEY` | `auth` | `str` | `(dev placeholder only)` | Required outside development/test | Secret | `32+ char hex string` | Signs guest demo tokens; weak values fail non-dev startup |
 | `DEMO_MODE` | `auth` | `bool` | `True` | Optional | Public | `true` | Simulates Gmail/Calendar writes when true |
 | `ALLOW_PUBLIC_DEMO` | `auth` | `bool` | `True` | Optional | Public | `true` | Allows POST /auth/demo guest sessions when demo_mode=true |
+| `DEMO_TOKEN_TTL_SECONDS` | `auth` | `int` | `3600` | Optional | Public | `3600` | Guest demo HMAC token lifetime in seconds |
 | `USER_TOKENS` | `auth` | `str` | `(empty)` | Optional | Secret | `{"tok-1":"owner-1"}` | JSON or CSV user_id:token map for API access |
 | `OWNER_USER_ID` | `auth` | `str` | `` | Optional | Public | `owner-1` | Only user allowed to execute live Gmail/Calendar actions |
 | `TRUSTED_PROXIES` | `auth` | `str` | `` | Optional | Public | `127.0.0.1,10.0.0.0/8` | CIDRs allowed to supply X-Forwarded-For/X-Real-IP |
@@ -40,6 +41,13 @@
 | `SUPABASE_JWT_AUDIENCE` | `auth` | `str` | `authenticated` | Optional | Public | `authenticated` | Expected aud claim in Supabase JWTs |
 | `SUPABASE_JWT_ISSUER` | `auth` | `str` | `` | Optional | Public | `https://xyz.supabase.co/auth/v1` | Expected iss claim in Supabase JWTs |
 | `SUPABASE_JWT_SECRET` | `auth` | `str` | `(empty)` | Optional | Secret | `` | Optional HS256 JWT verification secret (prefer JWKS) |
+| `SUPABASE_SERVICE_ROLE_KEY` | `auth` | `str` | `(empty)` | Optional | Secret | `` | Backend-only Supabase service_role key for DELETE /account auth deletion |
+| `SUPABASE_JWT_ALGORITHMS` | `auth` | `str` | `RS256,ES256,HS256` | Optional | Public | `RS256,ES256,HS256` | Allowed JWS signing algorithms when verifying Supabase JWTs |
+| `SUPABASE_JWKS_CACHE_TTL_SECONDS` | `auth` | `int` | `300` | Optional | Public | `300` | JWKS public key cache TTL in seconds |
+| `SUPABASE_JWKS_TIMEOUT_SECONDS` | `auth` | `float` | `5.0` | Optional | Public | `5.0` | HTTP timeout for JWKS fetch and Supabase Admin requests |
+| `SUPABASE_JWKS_COOLDOWN_SECONDS` | `auth` | `int` | `30` | Optional | Public | `30` | Minimum seconds between JWKS force-refreshes on unknown kid |
+| `SUPABASE_JWT_LEEWAY_SECONDS` | `auth` | `int` | `30` | Optional | Public | `30` | Clock skew leeway seconds accepted on JWT exp checks |
+| `SUPABASE_REQUIRED_CLAIMS` | `auth` | `str` | `sub,exp,iss,aud` | Optional | Public | `sub,exp,iss,aud` | Comma-separated JWT claims mandatory on every Supabase token |
 | `GROQ_API_KEY` | `llm` | `str` | `(required)` | Required | Secret | `gsk_...` | Primary Groq LLM & router inference fails without it |
 | `GEMINI_API_KEY` | `llm` | `str` | `(required)` | Required | Secret | `AIza...` | Gemini fallback inference and embeddings fail without it |
 | `GROQ_MODEL` | `llm` | `str` | `openai/gpt-oss-120b` | Optional | Public | `openai/gpt-oss-120b` | Primary Groq model ID |
@@ -64,6 +72,7 @@
 | `APPROX_CHARS_PER_TOKEN` | `llm` | `int` | `4` | Optional | Public | `4` | Character-per-token divisor used only when provider omits token usage |
 | `RESEARCH_URL_BUFFER_MAX_CHARS` | `llm` | `int` | `2048` | Optional | Public | `2048` | Max partial URL buffer held during ResearchAgent incremental streaming |
 | `RATE_LIMIT_MAX_PER_HOUR` | `rate_limits` | `int` | `50` | Optional | Public | `50` | Per-user and per-IP request cap per window |
+| `GUEST_DEMO_MAX_PER_HOUR` | `rate_limits` | `int` | `10` | Optional | Public | `10` | Per-IP hourly cap on POST /auth/demo guest session creation |
 | `RATE_LIMIT_WINDOW_SECONDS` | `rate_limits` | `int` | `3600` | Optional | Public | `3600` | Sliding/fixed window size in seconds |
 | `PAGINATION_DEFAULT_LIMIT` | `rate_limits` | `int` | `50` | Optional | Public | `50` | Default page size on /approvals and /logs/* |
 | `PAGINATION_MAX_LIMIT` | `rate_limits` | `int` | `200` | Optional | Public | `200` | Hard cap on API query limit parameter |
