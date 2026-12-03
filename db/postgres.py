@@ -768,3 +768,136 @@ async def get_metrics_summary(db: AsyncSession, user_id: str, window_days: int |
         "estimated_requests_count": est_reqs,
         "by_agent": by_agent,
     }
+
+
+async def export_user_data(db: AsyncSession, user_id: str) -> dict:
+    summaries = list((await _collect_session_summaries(db, user_id)).values())
+    summaries.sort(
+        key=lambda x: (x.get("last_message_at") or datetime.min.replace(tzinfo=UTC), x["session_id"]),
+        reverse=True,
+    )
+
+    msg_rows = (
+        await db.execute(
+            select(ConversationHistory)
+            .where(ConversationHistory.user_id == user_id)
+            .order_by(ConversationHistory.id.asc())
+        )
+    ).scalars().all()
+
+    pa_rows = (
+        await db.execute(
+            select(PendingAction)
+            .where(PendingAction.user_id == user_id)
+            .order_by(PendingAction.created_at.asc())
+        )
+    ).scalars().all()
+
+    act_rows = (
+        await db.execute(
+            select(ActionLog).where(ActionLog.user_id == user_id).order_by(ActionLog.id.asc())
+        )
+    ).scalars().all()
+
+    err_rows = (
+        await db.execute(
+            select(ErrorLog).where(ErrorLog.user_id == user_id).order_by(ErrorLog.id.asc())
+        )
+    ).scalars().all()
+
+    usage_rows = (
+        await db.execute(
+            select(UsageEvent).where(UsageEvent.user_id == user_id).order_by(UsageEvent.id.asc())
+        )
+    ).scalars().all()
+
+    return {
+        "sessions": [_format_session_summary(s) for s in summaries],
+        "messages": [
+            {
+                "id": m.id,
+                "session_id": m.session_id or "",
+                "agent": m.agent or "",
+                "role": m.role or "",
+                "content": m.content or "",
+                "created_at": m.created_at.isoformat() if m.created_at else "",
+            }
+            for m in msg_rows
+        ],
+        "pending_actions": [
+            {
+                "id": p.id,
+                "session_id": p.session_id,
+                "agent": p.agent,
+                "action_type": p.action_type,
+                "preview": p.preview,
+                "status": p.status,
+                "result_text": p.result_text or "",
+                "created_at": p.created_at.isoformat() if p.created_at else "",
+                "expires_at": p.expires_at.isoformat() if p.expires_at else "",
+                "resolved_at": p.resolved_at.isoformat() if p.resolved_at else "",
+            }
+            for p in pa_rows
+        ],
+        "action_logs": [
+            {
+                "id": a.id,
+                "session_id": a.session_id or "",
+                "agent": a.agent or "",
+                "action": a.action or "",
+                "detail": a.detail or "",
+                "status": a.status or "",
+                "created_at": a.created_at.isoformat() if a.created_at else "",
+            }
+            for a in act_rows
+        ],
+        "error_logs": [
+            {
+                "id": e.id,
+                "agent": e.agent or "",
+                "provider": e.provider or "",
+                "error": e.error or "",
+                "fallback": e.fallback or "",
+                "resolved": bool(e.resolved),
+                "created_at": e.created_at.isoformat() if e.created_at else "",
+            }
+            for e in err_rows
+        ],
+        "usage_events": [
+            {
+                "id": u.id,
+                "session_id": u.session_id,
+                "request_id": u.request_id,
+                "agent": u.agent,
+                "provider": u.provider,
+                "model": u.model,
+                "latency_ms": u.latency_ms,
+                "fallback_used": u.fallback_used,
+                "success": u.success,
+                "input_tokens": u.input_tokens,
+                "output_tokens": u.output_tokens,
+                "total_tokens": u.total_tokens,
+                "tokens_estimated": u.tokens_estimated,
+                "cost_usd": u.cost_usd,
+                "created_at": u.created_at.isoformat() if u.created_at else "",
+            }
+            for u in usage_rows
+        ],
+    }
+
+
+async def delete_all_user_data(db: AsyncSession, user_id: str) -> dict[str, int]:
+    r_hist = await db.execute(delete(ConversationHistory).where(ConversationHistory.user_id == user_id))
+    r_sess = await db.execute(delete(ChatSession).where(ChatSession.user_id == user_id))
+    r_pa = await db.execute(delete(PendingAction).where(PendingAction.user_id == user_id))
+    r_act = await db.execute(delete(ActionLog).where(ActionLog.user_id == user_id))
+    r_err = await db.execute(delete(ErrorLog).where(ErrorLog.user_id == user_id))
+    r_usage = await db.execute(delete(UsageEvent).where(UsageEvent.user_id == user_id))
+    return {
+        "db_history": r_hist.rowcount or 0,
+        "db_sessions": r_sess.rowcount or 0,
+        "db_pending_actions": r_pa.rowcount or 0,
+        "db_action_logs": r_act.rowcount or 0,
+        "db_error_logs": r_err.rowcount or 0,
+        "db_usage_events": r_usage.rowcount or 0,
+    }

@@ -138,8 +138,8 @@ async def load_hot_memory(user_id: str, session_id: str, agent: str) -> list:
             return list(data)
 
 
-async def clear_hot_memory(user_id: str, session_id: str) -> int:
-    prefix = f"memory:{user_id}:{session_id}:"
+async def clear_hot_memory(user_id: str, session_id: str | None = None) -> int:
+    prefix = f"memory:{user_id}:{session_id}:" if session_id else f"memory:{user_id}:"
     deleted = 0
     async with _get_fallback_lock():
         for k in [key for key in _fallback_memory if key.startswith(prefix)]:
@@ -147,7 +147,7 @@ async def clear_hot_memory(user_id: str, session_id: str) -> int:
             deleted += 1
     try:
         r = await get_redis()
-        keys = await r.keys(f"{prefix}*")
+        keys = [k async for k in r.scan_iter(match=f"{prefix}*")]
         if keys:
             deleted += await r.delete(*keys)
     except Exception as e:

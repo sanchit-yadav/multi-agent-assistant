@@ -247,9 +247,10 @@ class ChatResponse(BaseModel):
 
 
 class AuthMeResponse(BaseModel):
-    user_id:  str
-    is_owner: bool
-    is_demo:  bool
+    user_id:     str
+    is_owner:    bool
+    is_demo:     bool
+    auth_method: str = "token"
 
 
 class DemoAuthResponse(BaseModel):
@@ -392,3 +393,21 @@ class MetricsSummaryResponse(BaseModel):
     actual_requests_count:    int
     estimated_requests_count: int
     by_agent:                 dict[str, AgentMetricsOut] = Field(default_factory=dict)
+
+
+class AccountExportResponse(BaseModel):
+    exported_at:     str
+    account:         AuthMeResponse
+    sessions:        list[SessionSummaryOut] = Field(default_factory=list)
+    messages:        list[dict] = Field(default_factory=list)
+    pending_actions: list[dict] = Field(default_factory=list)
+    action_logs:     list[dict] = Field(default_factory=list)
+    error_logs:      list[dict] = Field(default_factory=list)
+    usage_events:    list[dict] = Field(default_factory=list)
+
+
+class AccountDeleteResponse(BaseModel):
+    message:         str
+    partial_failure: bool
+    deleted:         dict = Field(default_factory=dict)
+    errors:          dict = Field(default_factory=dict)

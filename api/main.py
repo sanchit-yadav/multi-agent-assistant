@@ -4,6 +4,7 @@ import re
 import time
 import uuid
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime
 
 from fastapi import (
     Depends,
@@ -24,6 +25,7 @@ from sqlalchemy import select
 from core.auth import (
     AuthenticatedUser,
     can_use_real_google_tools,
+    delete_supabase_auth_user,
     extract_client_ip,
     get_current_user,
     issue_demo_token,
@@ -35,6 +37,8 @@ from core.observability import shutdown_observability, trace_request
 from core.orchestrator import GraphExecutionError, run_graph, stream_graph
 from core.pydantic_schemas import (
     SESSION_ID_PATTERN,
+    AccountDeleteResponse,
+    AccountExportResponse,
     AgentMetaOut,
     AuthMeResponse,
     CalendarCreateAction,
@@ -66,7 +70,9 @@ from db.postgres import (
     clear_user_pending_actions,
     close_db,
     create_pending_action,
+    delete_all_user_data,
     delete_chat_session,
+    export_user_data,
     finalize_pending_action,
     get_db,
     get_metrics_summary,
@@ -309,19 +315,34 @@ async def health():
 
 
 @app.post("/auth/demo", response_model=DemoAuthResponse)
-async def auth_demo():
+async def auth_demo(http_request: Request):
     if not settings.demo_mode or not settings.allow_public_demo:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Public demo access is disabled.",
         )
+    client_ip = extract_client_ip(http_request)
+    guest_bucket = f"guest_create_ip:{client_ip}"
+    count = await get_rate_limit_count(guest_bucket)
+    cap = settings.rate_limit.guest_demo_max_per_hour
+    if count >= cap:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail=f"Guest session rate limit reached ({cap}/hour).",
+        )
+    await increment_rate_limit(guest_bucket)
     token, user_id = issue_demo_token()
     return DemoAuthResponse(token=token, user_id=user_id)
 
 
 @app.get("/auth/me", response_model=AuthMeResponse)
 async def auth_me(user: AuthenticatedUser = Depends(get_current_user)):
-    return AuthMeResponse(user_id=user.user_id, is_owner=user.is_owner, is_demo=user.is_demo)
+    return AuthMeResponse(
+        user_id=user.user_id,
+        is_owner=user.is_owner,
+        is_demo=user.is_demo,
+        auth_method=user.auth_method,
+    )
 
 
 async def _store_semantic_memories(
@@ -881,3 +902,64 @@ async def clear_memory(
         "deleted": deleted,
         "errors": errors,
     }
+
+
+@app.get("/account/export", response_model=AccountExportResponse)
+async def export_account(
+    response: Response,
+    user: AuthenticatedUser = Depends(get_current_user),
+    db=Depends(get_db),
+):
+    data = await export_user_data(db, user.user_id)
+    safe_id = re.sub(r"[^A-Za-z0-9._-]", "_", user.user_id)[:64]
+    response.headers["Content-Disposition"] = f'attachment; filename="account-export-{safe_id}.json"'
+    return AccountExportResponse(
+        exported_at=datetime.now(UTC).isoformat(),
+        account=AuthMeResponse(
+            user_id=user.user_id,
+            is_owner=user.is_owner,
+            is_demo=user.is_demo,
+            auth_method=user.auth_method,
+        ),
+        **data,
+    )
+
+
+@app.delete("/account", response_model=AccountDeleteResponse)
+async def delete_account(
+    user: AuthenticatedUser = Depends(get_current_user),
+    db=Depends(get_db),
+):
+    deleted: dict[str, int | bool] = {}
+    errors: dict[str, str] = {}
+
+    try:
+        db_counts = await delete_all_user_data(db, user.user_id)
+        deleted.update(db_counts)
+    except Exception as e:
+        errors["postgres"] = str(e)
+
+    try:
+        deleted["redis_keys"] = await clear_hot_memory(user.user_id, session_id=None)
+    except Exception as e:
+        errors["redis"] = str(e)
+
+    qdrant_ok, qdrant_err = await delete_user_vectors(user.user_id)
+    deleted["qdrant_vectors"] = qdrant_ok
+    if not qdrant_ok and qdrant_err:
+        errors["qdrant"] = qdrant_err
+
+    if user.auth_method == "supabase":
+        supa_ok, supa_err = await delete_supabase_auth_user(user.user_id)
+        deleted["supabase_user"] = supa_ok
+        if not supa_ok and supa_err:
+            errors["supabase_auth"] = supa_err
+    else:
+        deleted["supabase_user"] = False
+
+    return AccountDeleteResponse(
+        message="Account data deleted." if not errors else "Account deletion completed with partial errors.",
+        partial_failure=bool(errors),
+        deleted=deleted,
+        errors=errors,
+    )
