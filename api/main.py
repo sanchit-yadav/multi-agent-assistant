@@ -1,5 +1,6 @@
 import asyncio
 import json
+import re
 import time
 import uuid
 from contextlib import asynccontextmanager
@@ -10,6 +11,7 @@ from fastapi import (
     HTTPException,
     Query,
     Request,
+    Response,
     status,
 )
 from fastapi import (
@@ -33,13 +35,19 @@ from core.observability import shutdown_observability, trace_request
 from core.orchestrator import GraphExecutionError, run_graph, stream_graph
 from core.pydantic_schemas import (
     SESSION_ID_PATTERN,
+    AgentMetaOut,
     AuthMeResponse,
     CalendarCreateAction,
     ChatRequest,
     ChatResponse,
     DemoAuthResponse,
     EmailSendAction,
+    FeaturesMetaOut,
     HealthResponse,
+    LimitsMetaOut,
+    LinksMetaOut,
+    MetaResponse,
+    ModelsMetaOut,
     PendingActionOut,
 )
 from db.postgres import (
@@ -73,8 +81,27 @@ from db.redis_client import (
 )
 from tools.maps_tool import close_maps_session
 
-MAX_REQUESTS_PER_HOUR = 50
+MAX_REQUESTS_PER_HOUR = settings.rate_limit.max_requests_per_hour
 _background_tasks: set[asyncio.Task] = set()
+
+
+def _bounded_limit(limit: int | None) -> int:
+    default_lim = settings.rate_limit.pagination_default_limit
+    max_lim = settings.rate_limit.pagination_max_limit
+    if limit is None:
+        return default_lim
+    if limit < 1 or limit > max_lim:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=f"limit must be between 1 and {max_lim}.",
+        )
+    return limit
+
+
+def _validate_action_id(action_id: str) -> str:
+    if not re.fullmatch(settings.auth.action_id_pattern, action_id):
+        raise HTTPException(status_code=422, detail="Invalid action_id format.")
+    return action_id
 
 
 @asynccontextmanager
@@ -107,12 +134,16 @@ async def lifespan(app: FastAPI):
     logger.info("Shutting down")
 
 
-app = FastAPI(title="Multi-Agent Assistant", version="2.0.0", lifespan=lifespan)
+app = FastAPI(
+    title=settings.app_name,
+    description=settings.app_description,
+    version=settings.app_version,
+    lifespan=lifespan,
+)
 
-_allowed_origins = [o.strip() for o in settings.cors_origins.split(",") if o.strip()]
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=_allowed_origins,
+    allow_origins=settings.cors.origins,
     allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
     allow_headers=["Authorization", "Content-Type", "X-Auth-Token"],
 )
@@ -143,12 +174,62 @@ async def check_rate_limit(
         get_rate_limit_count(user_bucket),
         get_rate_limit_count(ip_bucket),
     )
-    if user_count >= MAX_REQUESTS_PER_HOUR or ip_count >= MAX_REQUESTS_PER_HOUR:
+    cap = settings.rate_limit.max_requests_per_hour
+    if user_count >= cap or ip_count >= cap:
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-            detail=f"Rate limit: {MAX_REQUESTS_PER_HOUR} req/hour.",
+            detail=f"Rate limit: {cap} req/hour.",
         )
     return user_bucket, ip_bucket
+
+
+@app.get("/meta", response_model=MetaResponse)
+async def get_meta(response: Response):
+    app_cfg = settings.app
+    rl_cfg = settings.rate_limit
+    response.headers["Cache-Control"] = f"public, max-age={app_cfg.meta_cache_ttl_seconds}"
+    agents = [
+        AgentMetaOut(
+            key=a["key"],
+            label=a["label"],
+            icon=a.get("icon", ""),
+            description=a.get("description", ""),
+        )
+        for a in app_cfg.agents
+    ]
+    return MetaResponse(
+        app_name=app_cfg.name,
+        app_description=app_cfg.description,
+        app_version=app_cfg.version,
+        app_tagline=app_cfg.tagline,
+        agents=agents,
+        modes=[a.key for a in agents],
+        timezones=app_cfg.timezones,
+        default_timezone=app_cfg.default_timezone,
+        models=ModelsMetaOut(
+            groq_model=settings.groq_model,
+            gemini_model=settings.gemini_model,
+            gemini_embedding_model=settings.gemini_embedding_model,
+        ),
+        limits=LimitsMetaOut(
+            max_message_length=settings.guardrails.max_message_length,
+            ui_max_messages=app_cfg.ui_max_messages,
+            rate_limit_max_per_hour=rl_cfg.max_requests_per_hour,
+            rate_limit_window_seconds=rl_cfg.window_seconds,
+            pagination_default_limit=rl_cfg.pagination_default_limit,
+            pagination_max_limit=rl_cfg.pagination_max_limit,
+            pending_action_ttl_minutes=settings.pending_action_ttl_minutes,
+        ),
+        features=FeaturesMetaOut(
+            demo_mode=settings.demo_mode,
+            guest_demo_enabled=bool(settings.demo_mode and settings.allow_public_demo),
+        ),
+        links=LinksMetaOut(
+            github_url=app_cfg.github_url,
+            linkedin_url=app_cfg.linkedin_url,
+            contact_url=app_cfg.contact_url,
+        ),
+    )
 
 
 async def _collect_dependency_health() -> tuple[str, dict[str, str]]:
@@ -475,21 +556,23 @@ async def chat_stream(
 @app.get("/approvals", response_model=list[PendingActionOut])
 async def get_approvals(
     status_filter: str | None = Query(default=None, alias="status"),
-    limit: int = Query(default=50, ge=1, le=200),
+    limit: int | None = Query(default=None),
     offset: int = Query(default=0, ge=0),
     user: AuthenticatedUser = Depends(get_current_user),
     db=Depends(get_db),
 ):
-    rows = await list_pending_actions(db, user.user_id, status_filter=status_filter, limit=limit, offset=offset)
+    lim = _bounded_limit(limit)
+    rows = await list_pending_actions(db, user.user_id, status_filter=status_filter, limit=lim, offset=offset)
     return [_to_pending_out(r) for r in rows]
 
 
 @app.post("/approvals/{action_id}/approve", response_model=PendingActionOut)
 async def approve_action(
-    action_id: str = FastApiPath(..., pattern=r"^[A-Za-z0-9_-]{1,64}$"),
+    action_id: str,
     user: AuthenticatedUser = Depends(get_current_user),
     db=Depends(get_db),
 ):
+    _validate_action_id(action_id)
     row, err_code = await claim_pending_action_for_execution(db, action_id, user.user_id)
     if err_code == "not_found":
         raise HTTPException(status_code=404, detail="Pending action not found.")
@@ -566,10 +649,11 @@ async def approve_action(
 
 @app.post("/approvals/{action_id}/cancel", response_model=PendingActionOut)
 async def cancel_action(
-    action_id: str = FastApiPath(..., pattern=r"^[A-Za-z0-9_-]{1,64}$"),
+    action_id: str,
     user: AuthenticatedUser = Depends(get_current_user),
     db=Depends(get_db),
 ):
+    _validate_action_id(action_id)
     row, err_code = await cancel_pending_action(db, action_id, user.user_id)
     if err_code == "not_found":
         raise HTTPException(status_code=404, detail="Pending action not found.")
@@ -581,12 +665,13 @@ async def cancel_action(
 @app.get("/logs/actions")
 async def get_action_logs(
     agent: str | None = None,
-    limit: int = Query(default=50, ge=1, le=200),
+    limit: int | None = Query(default=None),
     offset: int = Query(default=0, ge=0),
     user: AuthenticatedUser = Depends(get_current_user),
     db=Depends(get_db),
 ):
-    rows = await list_action_logs(db, user.user_id, agent=agent, limit=limit, offset=offset)
+    lim = _bounded_limit(limit)
+    rows = await list_action_logs(db, user.user_id, agent=agent, limit=lim, offset=offset)
     return [
         {
             "agent": r.agent,
@@ -601,12 +686,13 @@ async def get_action_logs(
 
 @app.get("/logs/errors")
 async def get_error_logs(
-    limit: int = Query(default=50, ge=1, le=200),
+    limit: int | None = Query(default=None),
     offset: int = Query(default=0, ge=0),
     user: AuthenticatedUser = Depends(get_current_user),
     db=Depends(get_db),
 ):
-    rows = await list_error_logs(db, user.user_id, limit=limit, offset=offset)
+    lim = _bounded_limit(limit)
+    rows = await list_error_logs(db, user.user_id, limit=lim, offset=offset)
     return [
         {
             "agent": r.agent,

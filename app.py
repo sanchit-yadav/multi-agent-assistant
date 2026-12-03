@@ -1,14 +1,93 @@
 import json
-import os
 
 import httpx
 import pandas as pd
 import streamlit as st
 
-API_URL = os.getenv("API_URL", "http://localhost:8000")
+from core.config import settings
+
+API_URL = settings.app.api_url
+HTTP_TIMEOUT = settings.app.ui_http_timeout_seconds
+STREAM_TIMEOUT = settings.app.ui_stream_timeout_seconds
+
+
+def _auth_headers() -> dict[str, str]:
+    tok = st.session_state.get("auth_token", "")
+    return {"Authorization": f"Bearer {tok}"} if tok else {}
+
+
+def api_post(endpoint: str, payload: dict | None = None) -> dict:
+    try:
+        r = httpx.post(f"{API_URL}{endpoint}", json=payload or {}, headers=_auth_headers(), timeout=HTTP_TIMEOUT)
+        r.raise_for_status()
+        return r.json()
+    except httpx.HTTPStatusError as e:
+        try:
+            detail = e.response.json().get("detail", str(e))
+        except Exception:
+            detail = str(e)
+        return {"error": detail}
+    except Exception as e:
+        return {"error": str(e)}
+
+
+def api_get(endpoint: str, params: dict | None = None, auth: bool = True) -> list | dict:
+    try:
+        headers = _auth_headers() if auth else {}
+        r = httpx.get(f"{API_URL}{endpoint}", params=params or {}, headers=headers, timeout=HTTP_TIMEOUT)
+        r.raise_for_status()
+        return r.json()
+    except httpx.HTTPStatusError as e:
+        try:
+            detail = e.response.json().get("detail", str(e))
+        except Exception:
+            detail = str(e)
+        return {"error": detail}
+    except Exception as e:
+        return {"error": str(e)}
+
+
+def api_delete(endpoint: str) -> dict:
+    try:
+        r = httpx.delete(f"{API_URL}{endpoint}", headers=_auth_headers(), timeout=HTTP_TIMEOUT)
+        r.raise_for_status()
+        return r.json()
+    except Exception as e:
+        return {"error": str(e)}
+
+
+@st.cache_data(ttl=settings.app.meta_cache_ttl_seconds)
+def fetch_meta() -> dict:
+    res = api_get("/meta", auth=False)
+    if isinstance(res, dict) and not res.get("error"):
+        return res
+    cfg = settings.app
+    return {
+        "app_name": cfg.name,
+        "app_tagline": cfg.tagline,
+        "agents": cfg.agents,
+        "timezones": cfg.timezones,
+        "default_timezone": cfg.default_timezone,
+        "limits": {
+            "ui_max_messages": cfg.ui_max_messages,
+        },
+        "features": {
+            "demo_mode": settings.demo_mode,
+            "guest_demo_enabled": bool(settings.demo_mode and settings.allow_public_demo),
+        },
+        "offline": True,
+    }
+
+
+META = fetch_meta()
+AGENT_META = {
+    a["key"]: {"icon": a.get("icon", ""), "label": a.get("label", a["key"]), "description": a.get("description", "")}
+    for a in META.get("agents", [])
+}
+MAX_MESSAGES = META.get("limits", {}).get("ui_max_messages", settings.app.ui_max_messages)
 
 st.set_page_config(
-    page_title="Multi-Agent Assistant — Enterprise",
+    page_title=META.get("app_name", settings.app.name),
     page_icon="🤖",
     layout="wide",
 )
@@ -34,62 +113,6 @@ st.markdown("""
 </style>
 """, unsafe_allow_html=True)
 
-AGENT_META = {
-    "auto":        {"icon": "✨", "label": "Auto-Route"},
-    "collaborate": {"icon": "🤝", "label": "Collaborate"},
-    "email":       {"icon": "📧", "label": "Email"},
-    "research":    {"icon": "🔍", "label": "Research"},
-    "calendar":    {"icon": "📅", "label": "Calendar"},
-    "travel":      {"icon": "✈️", "label": "Travel"},
-}
-
-MAX_MESSAGES = 20
-
-
-def _auth_headers() -> dict[str, str]:
-    tok = st.session_state.get("auth_token", "")
-    return {"Authorization": f"Bearer {tok}"} if tok else {}
-
-
-def api_post(endpoint: str, payload: dict | None = None) -> dict:
-    try:
-        r = httpx.post(f"{API_URL}{endpoint}", json=payload or {}, headers=_auth_headers(), timeout=30)
-        r.raise_for_status()
-        return r.json()
-    except httpx.HTTPStatusError as e:
-        try:
-            detail = e.response.json().get("detail", str(e))
-        except Exception:
-            detail = str(e)
-        return {"error": detail}
-    except Exception as e:
-        return {"error": str(e)}
-
-
-def api_get(endpoint: str, params: dict = None, auth: bool = True) -> list | dict:
-    try:
-        headers = _auth_headers() if auth else {}
-        r = httpx.get(f"{API_URL}{endpoint}", params=params or {}, headers=headers, timeout=30)
-        r.raise_for_status()
-        return r.json()
-    except httpx.HTTPStatusError as e:
-        try:
-            detail = e.response.json().get("detail", str(e))
-        except Exception:
-            detail = str(e)
-        return {"error": detail}
-    except Exception as e:
-        return {"error": str(e)}
-
-
-def api_delete(endpoint: str) -> dict:
-    try:
-        r = httpx.delete(f"{API_URL}{endpoint}", headers=_auth_headers(), timeout=30)
-        r.raise_for_status()
-        return r.json()
-    except Exception as e:
-        return {"error": str(e)}
-
 
 def render_streaming_chat(payload: dict, mode: str, placeholder, status_placeholder=None) -> str | None:
     step1_name = ""
@@ -102,7 +125,7 @@ def render_streaming_chat(payload: dict, mode: str, placeholder, status_placehol
 
     try:
         with httpx.stream(
-            "POST", f"{API_URL}/chat/stream", json=payload, headers=_auth_headers(), timeout=90
+            "POST", f"{API_URL}/chat/stream", json=payload, headers=_auth_headers(), timeout=STREAM_TIMEOUT
         ) as r:
             if r.status_code != 200:
                 raw = r.read().decode("utf-8", errors="ignore")
@@ -171,7 +194,7 @@ def render_streaming_chat(payload: dict, mode: str, placeholder, status_placehol
                     placeholder.error(f"❌ {ev.get('detail', 'Streaming error')}")
                     return None
 
-        provider = done_meta.get("provider", "groq")
+        provider = done_meta.get("provider", settings.groq_model)
         latency_ms = done_meta.get("latency_ms", 0)
         if done_meta.get("collaborated") or collaborated:
             final_md = (
@@ -224,24 +247,25 @@ def _render_sign_in_sidebar():
                 st.session_state.pop("auth_token", None)
                 st.error(me.get("error", "Invalid access token."))
 
-    if st.button("Continue as Demo Guest", use_container_width=True):
-        demo = api_post("/auth/demo")
-        if isinstance(demo, dict) and "token" in demo:
-            st.session_state["auth_token"] = demo["token"]
-            st.session_state["auth_user"] = {
-                "user_id": demo["user_id"],
-                "is_owner": False,
-                "is_demo": True,
-            }
-            st.rerun()
-        else:
-            st.error(demo.get("error", "Public demo unavailable."))
+    if META.get("features", {}).get("guest_demo_enabled", False):
+        if st.button("Continue as Demo Guest", use_container_width=True):
+            demo = api_post("/auth/demo")
+            if isinstance(demo, dict) and "token" in demo:
+                st.session_state["auth_token"] = demo["token"]
+                st.session_state["auth_user"] = {
+                    "user_id": demo["user_id"],
+                    "is_owner": False,
+                    "is_demo": True,
+                }
+                st.rerun()
+            else:
+                st.error(demo.get("error", "Public demo unavailable."))
 
 
 def _render_pending_approvals():
     if not st.session_state.get("auth_token"):
         return
-    pending = api_get("/approvals", {"status": "pending", "limit": 20})
+    pending = api_get("/approvals", {"status": "pending", "limit": settings.rate_limit.ui_approvals_limit})
     if not isinstance(pending, list) or not pending:
         return
 
@@ -272,9 +296,6 @@ def _render_pending_approvals():
 
 tab_chat, tab_logs = st.tabs(["💬  Chat", "📊  Logs Dashboard"])
 
-# ══════════════════════════════════════════════════════════════════════════════
-# CHAT TAB
-# ══════════════════════════════════════════════════════════════════════════════
 with tab_chat:
     col_side, col_main = st.columns([1, 3])
 
@@ -282,9 +303,10 @@ with tab_chat:
         _render_sign_in_sidebar()
         st.markdown("---")
         st.markdown("### 🤖 Agents")
+        agent_keys = list(AGENT_META.keys())
         mode = st.radio(
             "Agent",
-            list(AGENT_META.keys()),
+            agent_keys,
             format_func=lambda x: f"{AGENT_META[x]['icon']}  {AGENT_META[x]['label']}",
             label_visibility="collapsed",
         )
@@ -296,19 +318,11 @@ with tab_chat:
 
         st.caption(f"Session: `{st.session_state.session_id}`")
         st.caption(f"Messages: `{len(st.session_state.get(f'messages_{mode}', []))}/{MAX_MESSAGES}`")
-        user_timezone = st.selectbox(
-            "Timezone",
-            [
-                "Asia/Kolkata",
-                "UTC",
-                "America/New_York",
-                "America/Los_Angeles",
-                "Europe/London",
-                "Asia/Tokyo",
-                "Australia/Sydney",
-            ],
-            index=0,
-        )
+
+        tz_options = META.get("timezones") or [settings.default_timezone]
+        default_tz = META.get("default_timezone", settings.default_timezone)
+        default_idx = tz_options.index(default_tz) if default_tz in tz_options else 0
+        user_timezone = st.selectbox("Timezone", tz_options, index=default_idx)
 
         if st.button("🗑️ Clear memory", use_container_width=True, disabled=not bool(st.session_state.get("auth_token"))):
             res = api_delete(f"/memory/{st.session_state.session_id}")
@@ -323,12 +337,10 @@ with tab_chat:
         st.caption("FastAPI backend: healthy ✅" if not api_get("/health", auth=False).get("error") else "FastAPI: unreachable ❌")
 
     with col_main:
-        meta = AGENT_META[mode]
+        meta = AGENT_META.get(mode, {"icon": "🤖", "label": mode.title(), "description": ""})
         st.markdown(f"## {meta['icon']} {meta['label']} Mode")
-        if mode == "collaborate":
-            st.caption("Two agents may collaborate — one researches, the other acts.")
-        elif mode == "auto":
-            st.caption("LangGraph routes to the best agent automatically.")
+        if meta.get("description"):
+            st.caption(meta["description"])
         st.markdown("---")
 
         if not st.session_state.get("auth_token"):
@@ -375,9 +387,6 @@ with tab_chat:
 
                 st.rerun()
 
-# ══════════════════════════════════════════════════════════════════════════════
-# LOGS DASHBOARD TAB
-# ══════════════════════════════════════════════════════════════════════════════
 with tab_logs:
     st.markdown("## 📊 Logs Dashboard")
 
@@ -396,8 +405,8 @@ with tab_logs:
             (c3, "redis",    "Redis"),
             (c4, "qdrant",   "Qdrant"),
         ]:
-            status = services.get(svc, "unknown")
-            icon = "✅" if status == "ok" else "❌"
+            svc_status = services.get(svc, "unknown")
+            icon = "✅" if svc_status == "ok" else "❌"
             with col:
                 st.markdown(f"""<div class="metric-card">
                     <div class="metric-value">{icon}</div>
@@ -409,11 +418,9 @@ with tab_logs:
         st.info("Sign in via the Chat sidebar to view your scoped action and error logs.")
     else:
         st.markdown("#### 📋 Your Action Log")
-        agent_filter = st.selectbox(
-            "Filter", ["all", "email", "research", "calendar", "travel"],
-            label_visibility="collapsed"
-        )
-        logs = api_get("/logs/actions", {"agent": agent_filter, "limit": 50})
+        filter_choices = ["all"] + [k for k in AGENT_META if k not in ("auto", "collaborate")]
+        agent_filter = st.selectbox("Filter", filter_choices, label_visibility="collapsed")
+        logs = api_get("/logs/actions", {"agent": agent_filter, "limit": settings.rate_limit.ui_action_logs_limit})
         if isinstance(logs, list) and logs:
             df = pd.DataFrame(logs)
             df["timestamp"] = df["timestamp"].str[:16].str.replace("T", " ")
@@ -428,7 +435,7 @@ with tab_logs:
 
         st.markdown("---")
         st.markdown("#### 🛡️ Your Error & Fallback Log")
-        errors = api_get("/logs/errors", {"limit": 30})
+        errors = api_get("/logs/errors", {"limit": settings.rate_limit.ui_error_logs_limit})
         if isinstance(errors, list) and errors:
             df_err = pd.DataFrame(errors)
             df_err["timestamp"] = df_err["timestamp"].str[:16].str.replace("T", " ")
