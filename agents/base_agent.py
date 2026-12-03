@@ -61,14 +61,14 @@ def _get_shared_groq_client(streaming: bool = False, max_tokens: int | None = No
         kwargs: dict = {
             "api_key": settings.groq_api_key,
             "model": settings.groq_model,
-            "temperature": 0.3,
+            "temperature": settings.llm.temperature,
             "streaming": streaming,
-            "timeout": 30.0,
-            "max_retries": 1,
+            "timeout": settings.llm.timeout_seconds,
+            "max_retries": settings.llm.max_retries,
         }
         if max_tokens is not None:
             kwargs["max_tokens"] = max_tokens
-            kwargs["reasoning_effort"] = "low"
+            kwargs["reasoning_effort"] = settings.llm.router_reasoning_effort
         client = ChatGroq(**kwargs)
         _SHARED_GROQ_CLIENTS[key] = client
     return client
@@ -81,9 +81,9 @@ def _get_shared_gemini_client(max_tokens: int | None = None) -> ChatGoogleGenera
         kwargs: dict = {
             "model": settings.gemini_model,
             "google_api_key": settings.gemini_api_key,
-            "temperature": 0.3,
-            "timeout": 30.0,
-            "max_retries": 1,
+            "temperature": settings.llm.temperature,
+            "timeout": settings.llm.timeout_seconds,
+            "max_retries": settings.llm.max_retries,
         }
         if max_tokens is not None:
             kwargs["max_output_tokens"] = max_tokens
@@ -95,7 +95,7 @@ def _get_shared_gemini_client(max_tokens: int | None = None) -> ChatGoogleGenera
 class BaseAgent:
     SYSTEM_PROMPT: str = ""
     TOOLS:         list = []
-    MAX_TOOL_ROUNDS: int = 2
+    MAX_TOOL_ROUNDS: int = settings.llm.max_tool_rounds
     TOOL_MAX_TOKENS: int | None = None
     name:          str = "Base Agent"
     agent_key:     str = "base"
@@ -315,7 +315,7 @@ class BaseAgent:
             not self.pending_actions
             and not self.actions
             and "?" in reply
-            and len(reply) < 400
+            and len(reply) < settings.llm.clarify_max_chars
         )
 
     def chat(
@@ -448,7 +448,7 @@ class BaseAgent:
         self.needs_input = False
 
     def _log_action(self, action: str, detail: str, status: str = "success"):
-        safe_detail = redact_pii(detail, max_len=120)
+        safe_detail = redact_pii(detail, max_len=settings.guardrails.pii_redact_max_len)
         log_fn = logger.info if status == "success" else logger.warning
         log_fn(f"{self.name} | {action} | {status} | {safe_detail}")
         self.actions.append({

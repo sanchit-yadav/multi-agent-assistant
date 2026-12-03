@@ -4,8 +4,9 @@ from core.logger import logger
 _tavily_cache: tuple[type, str, object] | None = None
 
 
-def search_with_status(query: str, max_results: int = 5) -> dict:
+def search_with_status(query: str, max_results: int | None = None) -> dict:
     global _tavily_cache
+    lim = max_results if max_results is not None else settings.search.default_max_results
     tavily_err = ""
     try:
         from tavily import TavilyClient
@@ -15,7 +16,7 @@ def search_with_status(query: str, max_results: int = 5) -> dict:
         else:
             client = TavilyClient(api_key=settings.tavily_api_key)
             _tavily_cache = (TavilyClient, settings.tavily_api_key, client)
-        results = client.search(query=query, max_results=max_results)
+        results = client.search(query=query, max_results=lim)
         items = [
             {
                 "title": r.get("title", ""),
@@ -33,7 +34,7 @@ def search_with_status(query: str, max_results: int = 5) -> dict:
         from duckduckgo_search import DDGS
 
         with DDGS() as ddgs:
-            results = list(ddgs.text(query, max_results=max_results))
+            results = list(ddgs.text(query, max_results=lim))
         items = [
             {
                 "title": r.get("title", ""),
@@ -53,5 +54,5 @@ def search_with_status(query: str, max_results: int = 5) -> dict:
         }
 
 
-def search(query: str, max_results: int = 5) -> list:
+def search(query: str, max_results: int | None = None) -> list:
     return search_with_status(query, max_results=max_results)["results"]

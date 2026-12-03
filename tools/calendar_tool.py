@@ -41,15 +41,16 @@ def create_event(
     return f"Event '{title}' created on {date} at {time} ({tz_name}). Link: {link}"
 
 
-def list_events(days_ahead: int = 7, timezone: str | None = None) -> list[dict]:
+def list_events(days_ahead: int | None = None, timezone: str | None = None) -> list[dict]:
+    days = days_ahead if days_ahead is not None else settings.google.calendar_default_days_ahead
     _, tz = _resolve_tz(timezone)
     now = datetime.now(tz)
-    future = now + timedelta(days=days_ahead)
+    future = now + timedelta(days=days)
     result = _service().events().list(
         calendarId="primary",
         timeMin=now.isoformat(),
         timeMax=future.isoformat(),
-        maxResults=10,
+        maxResults=settings.google.calendar_default_list_results,
         singleEvents=True,
         orderBy="startTime",
     ).execute()

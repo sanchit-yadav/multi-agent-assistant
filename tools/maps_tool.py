@@ -8,15 +8,15 @@ from core.config import settings
 from core.logger import logger
 from core.pydantic_schemas import ALLOWED_OVERPASS_CATEGORIES
 
-NOMINATIM = "https://nominatim.openstreetmap.org/search"
-OVERPASS = "https://overpass-api.de/api/interpreter"
-HEADERS = {"User-Agent": settings.osm_user_agent}
+NOMINATIM = settings.maps.nominatim_url
+OVERPASS = settings.maps.overpass_url
+HEADERS = {"User-Agent": settings.maps.user_agent}
 
 _OSM_LOCK = threading.Lock()
 _last_nominatim_call = 0.0
-_NOMINATIM_MIN_INTERVAL = 1.0
-_CACHE_TTL = 300.0
-_MAX_CACHE_ENTRIES = 256
+_NOMINATIM_MIN_INTERVAL = settings.maps.nominatim_min_interval
+_CACHE_TTL = settings.maps.cache_ttl_seconds
+_MAX_CACHE_ENTRIES = settings.maps.cache_max_entries
 _MAPS_CACHE: dict[tuple, tuple[float, object]] = {}
 _HTTP_SESSION: requests.Session | None = None
 _ORIG_REQUESTS_GET = requests.get
@@ -98,14 +98,14 @@ def search_place(query: str) -> dict:
                 NOMINATIM,
                 params={"q": query, "format": "json", "limit": 1},
                 headers=HEADERS,
-                timeout=10,
+                timeout=settings.maps.nominatim_timeout,
             )
         else:
             resp = _get_http_session().get(
                 NOMINATIM,
                 params={"q": query, "format": "json", "limit": 1},
                 headers=HEADERS,
-                timeout=10,
+                timeout=settings.maps.nominatim_timeout,
             )
         resp.raise_for_status()
         results = resp.json()
@@ -116,7 +116,7 @@ def search_place(query: str) -> dict:
             "name": p.get("display_name", ""),
             "latitude": p.get("lat", ""),
             "longitude": p.get("lon", ""),
-            "map_url": f"https://www.openstreetmap.org/#map=14/{p['lat']}/{p['lon']}",
+            "map_url": f"{settings.maps.map_base_url}/{p['lat']}/{p['lon']}",
         }
         _cache_set(cache_key, data)
         return dict(data)
@@ -140,12 +140,15 @@ def get_nearby_places(lat: float | str, lon: float | str, category: str = "touri
     if cached is not None:
         return list(cached)
 
-    query = f'[out:json][timeout:10];node["{category}"](around:3000,{lat_num},{lon_num});out 6;'
+    radius = settings.maps.overpass_radius_m
+    limit = settings.maps.overpass_limit
+    timeout_s = int(settings.maps.nominatim_timeout)
+    query = f'[out:json][timeout:{timeout_s}];node["{category}"](around:{radius},{lat_num},{lon_num});out {limit};'
     try:
         if requests.post is not _ORIG_REQUESTS_POST:
-            resp = requests.post(OVERPASS, data=query, headers=HEADERS, timeout=15)
+            resp = requests.post(OVERPASS, data=query, headers=HEADERS, timeout=settings.maps.overpass_timeout)
         else:
-            resp = _get_http_session().post(OVERPASS, data=query, headers=HEADERS, timeout=15)
+            resp = _get_http_session().post(OVERPASS, data=query, headers=HEADERS, timeout=settings.maps.overpass_timeout)
         resp.raise_for_status()
         elements = resp.json().get("elements", [])
         places = [

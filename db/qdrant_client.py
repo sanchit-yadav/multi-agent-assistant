@@ -9,8 +9,6 @@ _qdrant_client_key: tuple[str, int] | None = None
 _genai_client = None
 _genai_api_key: str | None = None
 
-_QDRANT_OP_TIMEOUT = 5.0
-
 
 def _is_transient_error(exc: Exception) -> bool:
     return isinstance(exc, TimeoutError | asyncio.TimeoutError | ConnectionError | OSError)
@@ -36,10 +34,14 @@ async def get_qdrant():
         # Close only if belonging to the same live event loop
         if _qdrant_client is not None and _qdrant_client_key and _qdrant_client_key[1] == loop_id:
             try:
-                await asyncio.wait_for(_qdrant_client.close(), timeout=1.0)
+                await asyncio.wait_for(_qdrant_client.close(), timeout=settings.qdrant.close_timeout)
             except Exception:
                 pass
-        _qdrant_client = AsyncQdrantClient(url=settings.qdrant_url, timeout=2.0, check_compatibility=False)
+        _qdrant_client = AsyncQdrantClient(
+            url=settings.qdrant_url,
+            timeout=settings.qdrant.client_timeout,
+            check_compatibility=False,
+        )
         _qdrant_client_key = target_key
     return _qdrant_client
 
@@ -54,7 +56,7 @@ async def close_qdrant():
         _qdrant_client_key = None
         if key and key[1] == loop_id:
             try:
-                await asyncio.wait_for(client.close(), timeout=1.0)
+                await asyncio.wait_for(client.close(), timeout=settings.qdrant.close_timeout)
             except Exception:
                 pass
 
@@ -70,7 +72,7 @@ def reset_qdrant_clients():
 async def check_qdrant_health() -> str:
     try:
         client = await get_qdrant()
-        await asyncio.wait_for(client.get_collections(), timeout=_QDRANT_OP_TIMEOUT)
+        await asyncio.wait_for(client.get_collections(), timeout=settings.qdrant.op_timeout)
         return "ok"
     except Exception as e:
         return f"error: {str(e)[:40]}"
@@ -81,14 +83,14 @@ async def ensure_collection():
 
     client = await get_qdrant()
     try:
-        await asyncio.wait_for(client.get_collection(settings.qdrant_collection), timeout=_QDRANT_OP_TIMEOUT)
+        await asyncio.wait_for(client.get_collection(settings.qdrant_collection), timeout=settings.qdrant.op_timeout)
     except Exception:
         await asyncio.wait_for(
             client.create_collection(
                 collection_name=settings.qdrant_collection,
                 vectors_config=VectorParams(size=settings.qdrant_vector_size, distance=Distance.COSINE),
             ),
-            timeout=_QDRANT_OP_TIMEOUT,
+            timeout=settings.qdrant.op_timeout,
         )
         logger.info(f"Qdrant collection created: {settings.qdrant_collection}")
 
@@ -110,7 +112,8 @@ async def store_memory(user_id: str, agent: str, session_id: str, text: str):
     if not user_id or not text or not text.strip():
         return
     try:
-        embedding = await asyncio.wait_for(asyncio.to_thread(_embed_text, text[:2000]), timeout=_QDRANT_OP_TIMEOUT)
+        capped = text[:settings.qdrant.store_max_chars]
+        embedding = await asyncio.wait_for(asyncio.to_thread(_embed_text, capped), timeout=settings.qdrant.op_timeout)
         from qdrant_client.models import PointStruct
 
         pid = str(uuid.uuid4())
@@ -118,29 +121,33 @@ async def store_memory(user_id: str, agent: str, session_id: str, text: str):
         point = PointStruct(
             id=pid,
             vector=embedding,
-            payload={"user_id": user_id, "agent": agent, "session_id": session_id, "text": text[:2000]},
+            payload={"user_id": user_id, "agent": agent, "session_id": session_id, "text": capped},
         )
         for attempt in range(2):
             try:
                 await asyncio.wait_for(
                     client.upsert(collection_name=settings.qdrant_collection, points=[point]),
-                    timeout=_QDRANT_OP_TIMEOUT,
+                    timeout=settings.qdrant.op_timeout,
                 )
                 break
             except Exception as exc:
                 if attempt == 0 and _is_transient_error(exc):
-                    await asyncio.sleep(0.1)
+                    await asyncio.sleep(settings.qdrant.retry_backoff_seconds)
                     continue
                 raise
     except Exception as e:
         logger.warning(f"Qdrant store failed: {e}")
 
 
-async def search_memory(user_id: str, agent: str, query: str, limit: int = 3) -> list[str]:
+async def search_memory(user_id: str, agent: str, query: str, limit: int | None = None) -> list[str]:
     if not user_id or not query or not query.strip():
         return []
+    lim = limit if limit is not None else settings.qdrant.search_limit
     try:
-        embedding = await asyncio.wait_for(asyncio.to_thread(_embed_text, query[:1000]), timeout=_QDRANT_OP_TIMEOUT)
+        embedding = await asyncio.wait_for(
+            asyncio.to_thread(_embed_text, query[:settings.qdrant.query_max_chars]),
+            timeout=settings.qdrant.op_timeout,
+        )
         from qdrant_client.models import FieldCondition, Filter, MatchValue
 
         client = await get_qdrant()
@@ -158,14 +165,14 @@ async def search_memory(user_id: str, agent: str, query: str, limit: int = 3) ->
                         collection_name=settings.qdrant_collection,
                         query=embedding,
                         query_filter=q_filter,
-                        limit=limit,
+                        limit=lim,
                     ),
-                    timeout=_QDRANT_OP_TIMEOUT,
+                    timeout=settings.qdrant.op_timeout,
                 )
                 break
             except Exception as exc:
                 if attempt == 0 and _is_transient_error(exc):
-                    await asyncio.sleep(0.1)
+                    await asyncio.sleep(settings.qdrant.retry_backoff_seconds)
                     continue
                 raise
         return [
@@ -194,7 +201,7 @@ async def delete_user_vectors(user_id: str, session_id: str | None = None) -> tu
                 collection_name=settings.qdrant_collection,
                 points_selector=FilterSelector(filter=Filter(must=conditions)),
             ),
-            timeout=_QDRANT_OP_TIMEOUT,
+            timeout=settings.qdrant.op_timeout,
         )
         return True, ""
     except Exception as e:

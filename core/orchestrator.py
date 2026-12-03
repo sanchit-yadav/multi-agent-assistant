@@ -57,15 +57,15 @@ class AgentState(TypedDict):
 _router_llm = ChatGroq(
     api_key=settings.groq_api_key,
     model=settings.groq_model,
-    temperature=0.1,
-    max_tokens=512,
-    reasoning_effort="low",
+    temperature=settings.llm.router_temperature,
+    max_tokens=settings.llm.router_max_tokens,
+    reasoning_effort=settings.llm.router_reasoning_effort,
 )
 
 _router_gemini_llm = ChatGoogleGenerativeAI(
     model=settings.gemini_model,
     google_api_key=settings.gemini_api_key,
-    temperature=0.1,
+    temperature=settings.llm.router_temperature,
 )
 
 ROUTE_PROMPT = """You are an intent classifier for a multi-agent assistant.
@@ -269,7 +269,7 @@ async def _load_agent_context(
             logger.warning(f"DB history fallback failed: {e}")
             history = []
 
-    memories = await search_memory(user_id, agent_key, query, limit=3)
+    memories = await search_memory(user_id, agent_key, query, limit=settings.llm.orchestrator_memory_limit)
     semantic_context = "\n".join(f"- {m}" for m in memories) if memories else ""
     return history, semantic_context
 

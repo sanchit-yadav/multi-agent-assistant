@@ -20,17 +20,18 @@ def _get_fallback_lock() -> asyncio.Lock:
     loop_id = id(asyncio.get_running_loop())
     lock = _fallback_locks.get(loop_id)
     if lock is None:
-        if len(_fallback_locks) > 64:
+        if len(_fallback_locks) > settings.redis.fallback_lock_cap:
             _fallback_locks.clear()
         lock = asyncio.Lock()
         _fallback_locks[loop_id] = lock
     return lock
 
-MEMORY_TTL = 3600
-CACHE_TTL = 300
-MAX_MESSAGES = 20
-MAX_FALLBACK_KEYS = 2000
-REDIS_BACKOFF_SECONDS = 15.0
+
+MEMORY_TTL = settings.redis.memory_ttl_seconds
+CACHE_TTL = settings.redis.cache_ttl_seconds
+MAX_MESSAGES = settings.redis.max_messages
+MAX_FALLBACK_KEYS = settings.redis.max_fallback_keys
+REDIS_BACKOFF_SECONDS = settings.redis.backoff_seconds
 
 _ATOMIC_INCR_SCRIPT = """
 local current = redis.call('INCR', KEYS[1])
@@ -54,8 +55,8 @@ async def get_redis():
             settings.redis_url,
             encoding="utf-8",
             decode_responses=True,
-            socket_connect_timeout=1.0,
-            socket_timeout=1.0,
+            socket_connect_timeout=settings.redis.socket_connect_timeout,
+            socket_timeout=settings.redis.socket_timeout,
         )
         _redis_key = target_key
     return _redis
@@ -63,7 +64,7 @@ async def get_redis():
 
 def _log_redis_fallback(exc: Exception):
     global _redis_warned, _redis_retry_after
-    _redis_retry_after = time.monotonic() + REDIS_BACKOFF_SECONDS
+    _redis_retry_after = time.monotonic() + settings.redis.backoff_seconds
     if not _redis_warned:
         logger.warning(f"Redis unavailable ({exc}); using in-memory fallback")
         _redis_warned = True
@@ -73,8 +74,9 @@ def _evict_expired(store: dict, now: float):
     expired = [k for k, (exp, _) in store.items() if now > exp]
     for k in expired:
         store.pop(k, None)
-    if len(store) > MAX_FALLBACK_KEYS:
-        overflow = len(store) - MAX_FALLBACK_KEYS
+    max_keys = settings.redis.max_fallback_keys
+    if len(store) > max_keys:
+        overflow = len(store) - max_keys
         oldest = sorted(store.items(), key=lambda item: item[1][0])[:overflow]
         for k, _ in oldest:
             store.pop(k, None)
@@ -89,7 +91,7 @@ async def close_redis():
         _redis_key = None
         if key and key[1] == id(asyncio.get_running_loop()):
             try:
-                await asyncio.wait_for(client.aclose(), timeout=1.0)
+                await asyncio.wait_for(client.aclose(), timeout=settings.redis.close_timeout)
             except Exception:
                 pass
 
@@ -174,11 +176,12 @@ async def get_rate_limit_count(bucket_key: str) -> int:
             return count
 
 
-async def increment_rate_limit(bucket_key: str, window: int = 3600) -> int:
+async def increment_rate_limit(bucket_key: str, window: int | None = None) -> int:
+    win = window if window is not None else settings.rate_limit.window_seconds
     key = f"rl:{bucket_key}"
     try:
         r = await get_redis()
-        result = await r.eval(_ATOMIC_INCR_SCRIPT, 1, key, window)
+        result = await r.eval(_ATOMIC_INCR_SCRIPT, 1, key, win)
         return int(result)
     except Exception as e:
         _log_redis_fallback(e)
@@ -187,7 +190,7 @@ async def increment_rate_limit(bucket_key: str, window: int = 3600) -> int:
             _evict_expired(_fallback_rl, now)
             entry = _fallback_rl.get(key)
             if not entry or now > entry[0]:
-                _fallback_rl[key] = (now + window, 1)
+                _fallback_rl[key] = (now + win, 1)
                 return 1
             expires_at, count = entry
             new_count = count + 1

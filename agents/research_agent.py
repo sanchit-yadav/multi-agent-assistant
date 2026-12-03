@@ -4,6 +4,7 @@ from collections.abc import Callable, Generator
 from langchain_core.messages import HumanMessage
 
 from agents.base_agent import BaseAgent
+from core.config import settings
 from core.logger import logger
 
 SYSTEM_PROMPT = """You are a Research Agent with live web search. Provide structured,
@@ -18,9 +19,10 @@ def _build_search_query(user_message: str) -> str:
     match = _ORIG_REQ_RE.search(user_message)
     base = match.group(1).strip() if match else user_message.strip()
     base = re.sub(r"\s+", " ", base)
-    if len(base) <= 120:
+    cap = settings.llm.research_max_query_chars
+    if len(base) <= cap:
         return base
-    return base[:117].rsplit(" ", 1)[0] + "..."
+    return base[: max(1, cap - 3)].rsplit(" ", 1)[0] + "..."
 
 
 def _enforce_citations(reply: str, allowed_urls: set[str]) -> str:

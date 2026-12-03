@@ -5,6 +5,7 @@ from langchain_core.tools import tool
 from pydantic import ValidationError
 
 from agents.base_agent import BaseAgent
+from core.config import settings
 from core.pydantic_schemas import TravelNearby, TravelSearchPlace
 
 
@@ -33,8 +34,8 @@ SYSTEM_PROMPT = """You are a Travel Agent with OpenStreetMap access.
 class TravelAgent(BaseAgent):
     SYSTEM_PROMPT = SYSTEM_PROMPT
     TOOLS = [search_place_info, find_nearby_places]
-    MAX_TOOL_ROUNDS = 2
-    TOOL_MAX_TOKENS = 256
+    MAX_TOOL_ROUNDS = settings.llm.max_tool_rounds
+    TOOL_MAX_TOKENS = settings.llm.travel_tool_max_tokens
     name = "Travel Agent"
     agent_key = "travel"
 

@@ -5,9 +5,10 @@ from html.parser import HTMLParser
 from googleapiclient.discovery import build
 
 from auth.google_auth import GMAIL_READ_SCOPES, GMAIL_SEND_SCOPES, get_google_credentials
+from core.config import settings
 from core.logger import logger
 
-MAX_EMAIL_BODY_CHARS = 3000
+MAX_EMAIL_BODY_CHARS = settings.google.gmail_max_body_chars
 
 
 class _HTMLTextExtractor(HTMLParser):
@@ -87,13 +88,16 @@ def send_email(to: str, subject: str, body: str) -> str:
     return f"Email successfully sent to {to} with subject '{subject}'."
 
 
-def read_emails(max_results: int = 5, query: str = "") -> list[dict]:
+def read_emails(max_results: int | None = None, query: str = "") -> list[dict]:
+    req_count = max_results if max_results is not None else settings.google.gmail_default_max_results
+    cap = settings.google.gmail_max_results_cap
     svc = _service(GMAIL_READ_SCOPES)
-    list_kwargs = {"userId": "me", "maxResults": max(1, min(max_results, 20)), "labelIds": ["INBOX"]}
+    list_kwargs = {"userId": "me", "maxResults": max(1, min(req_count, cap)), "labelIds": ["INBOX"]}
     if query and query.strip():
         list_kwargs["q"] = query.strip()
     results = svc.users().messages().list(**list_kwargs).execute()
     messages = results.get("messages", [])
+    snippet_cap = settings.google.gmail_snippet_max_chars
     emails = []
     for msg in messages:
         detail = svc.users().messages().get(
@@ -108,7 +112,7 @@ def read_emails(max_results: int = 5, query: str = "") -> list[dict]:
             "from": headers.get("From", "Unknown"),
             "subject": headers.get("Subject", "No subject"),
             "date": headers.get("Date", ""),
-            "snippet": detail.get("snippet", "")[:300],
+            "snippet": detail.get("snippet", "")[:snippet_cap],
         })
     return emails
 

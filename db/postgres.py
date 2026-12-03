@@ -22,11 +22,11 @@ from core.config import settings
 from core.guardrails import redact_pii
 from core.logger import logger
 
-LEGACY_UNOWNED_USER_ID = "__legacy_unowned__"
+LEGACY_UNOWNED_USER_ID = settings.postgres.legacy_unowned_user_id
 
 _engine_kwargs = {"echo": False}
 if settings.database_url.startswith("sqlite"):
-    _engine_kwargs["connect_args"] = {"timeout": 15}
+    _engine_kwargs["connect_args"] = {"timeout": settings.postgres.sqlite_connect_timeout}
 
 engine = create_async_engine(settings.database_url, **_engine_kwargs)
 AsyncSessionLocal = async_sessionmaker(bind=engine, class_=AsyncSession, expire_on_commit=False)
@@ -169,8 +169,9 @@ async def save_message(db: AsyncSession, user_id: str, session_id: str, agent: s
 
 
 async def load_recent_messages(
-    db: AsyncSession, user_id: str, session_id: str, agent: str, limit: int = 20
+    db: AsyncSession, user_id: str, session_id: str, agent: str, limit: int | None = None
 ) -> list[dict]:
+    lim = limit if limit is not None else settings.postgres.history_limit
     q = (
         select(ConversationHistory)
         .where(
@@ -179,7 +180,7 @@ async def load_recent_messages(
             ConversationHistory.agent == agent,
         )
         .order_by(desc(ConversationHistory.id))
-        .limit(limit)
+        .limit(lim)
     )
     rows = (await db.execute(q)).scalars().all()
     rows.reverse()
@@ -201,7 +202,7 @@ async def save_action_log(
             session_id=session_id,
             agent=agent,
             action=action,
-            detail=redact_pii(detail, max_len=160),
+            detail=redact_pii(detail, max_len=settings.guardrails.action_detail_max_len),
             status=status,
         )
     )
@@ -221,7 +222,7 @@ async def save_error_log(
             user_id=user_id,
             agent=agent,
             provider=provider,
-            error=redact_pii(error, max_len=240),
+            error=redact_pii(error, max_len=settings.guardrails.error_log_max_len),
             fallback=fallback,
             resolved=resolved,
         )
@@ -268,14 +269,15 @@ async def create_pending_action(
 
 
 async def list_pending_actions(
-    db: AsyncSession, user_id: str, status_filter: str | None = None, limit: int = 50, offset: int = 0
+    db: AsyncSession, user_id: str, status_filter: str | None = None, limit: int | None = None, offset: int = 0
 ) -> list[PendingAction]:
+    lim = limit if limit is not None else settings.rate_limit.pagination_default_limit
     q = (
         select(PendingAction)
         .where(PendingAction.user_id == user_id)
         .order_by(desc(PendingAction.created_at))
         .offset(max(0, offset))
-        .limit(limit)
+        .limit(lim)
     )
     if status_filter:
         q = q.where(PendingAction.status == status_filter)
@@ -286,15 +288,16 @@ async def list_action_logs(
     db: AsyncSession,
     user_id: str,
     agent: str | None = None,
-    limit: int = 50,
+    limit: int | None = None,
     offset: int = 0,
 ) -> list[ActionLog]:
+    lim = limit if limit is not None else settings.rate_limit.pagination_default_limit
     q = (
         select(ActionLog)
         .where(ActionLog.user_id == user_id)
         .order_by(desc(ActionLog.created_at), desc(ActionLog.id))
         .offset(max(0, offset))
-        .limit(limit)
+        .limit(lim)
     )
     if agent and agent != "all":
         q = q.where(ActionLog.agent == agent)
@@ -304,15 +307,16 @@ async def list_action_logs(
 async def list_error_logs(
     db: AsyncSession,
     user_id: str,
-    limit: int = 50,
+    limit: int | None = None,
     offset: int = 0,
 ) -> list[ErrorLog]:
+    lim = limit if limit is not None else settings.rate_limit.pagination_default_limit
     q = (
         select(ErrorLog)
         .where(ErrorLog.user_id == user_id)
         .order_by(desc(ErrorLog.created_at), desc(ErrorLog.id))
         .offset(max(0, offset))
-        .limit(limit)
+        .limit(lim)
     )
     return list((await db.execute(q)).scalars().all())
 

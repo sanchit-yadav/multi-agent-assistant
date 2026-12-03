@@ -100,13 +100,14 @@ def _activate_live_keys(monkeypatch):
     )
 
 
-def _extract_token_cost_usd(ai_msg) -> tuple[int, float]:
+def _extract_token_cost_usd(ai_msg, model: str | None = None) -> tuple[int, float]:
+    from core.config import settings
+
     meta = getattr(ai_msg, "usage_metadata", None) or {}
     in_tok = int(meta.get("input_tokens", 0) or 0)
     out_tok = int(meta.get("output_tokens", 0) or 0)
     total = in_tok + out_tok
-    # Rough blended estimate ($0.20 / 1M tokens) purely for relative benchmark tracking
-    est_cost = total * 0.20 / 1_000_000
+    est_cost = settings.pricing.estimate_cost_usd(model or settings.groq_model, in_tok, out_tok)
     return total, est_cost
 
 
