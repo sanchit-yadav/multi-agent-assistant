@@ -2,9 +2,30 @@ import { createServerClient } from "@supabase/ssr";
 import { NextResponse, type NextRequest } from "next/server";
 import { getFrontendConfig } from "@/lib/config";
 
+function buildCspHeader(apiUrl: string, supabaseUrl: string, isDev: boolean): string {
+  const connectOrigins = ["'self'", apiUrl, supabaseUrl].filter(Boolean).join(" ");
+  const scriptSrc = isDev ? "'self' 'unsafe-inline' 'unsafe-eval'" : "'self' 'unsafe-inline'";
+  return [
+    "default-src 'self'",
+    `script-src ${scriptSrc}`,
+    "style-src 'self' 'unsafe-inline'",
+    "img-src 'self' data: blob:",
+    "font-src 'self' data:",
+    `connect-src ${connectOrigins}`,
+    "object-src 'none'",
+    "base-uri 'self'",
+    "form-action 'self'",
+    "frame-ancestors 'none'",
+  ].join("; ");
+}
+
 export async function proxy(request: NextRequest) {
   const cfg = getFrontendConfig();
+  const isDev = process.env.NODE_ENV !== "production";
+  const csp = buildCspHeader(cfg.apiUrl, cfg.supabaseUrl, isDev);
+
   let response = NextResponse.next({ request });
+  response.headers.set("Content-Security-Policy", csp);
 
   let hasSupabaseUser = false;
 
@@ -17,6 +38,7 @@ export async function proxy(request: NextRequest) {
         setAll(cookiesToSet) {
           cookiesToSet.forEach(({ name, value }) => request.cookies.set(name, value));
           response = NextResponse.next({ request });
+          response.headers.set("Content-Security-Policy", csp);
           cookiesToSet.forEach(({ name, value, options }) =>
             response.cookies.set(name, value, options)
           );
@@ -41,7 +63,9 @@ export async function proxy(request: NextRequest) {
     const redirectUrl = request.nextUrl.clone();
     redirectUrl.pathname = cfg.routes.login;
     redirectUrl.searchParams.set("next", pathname);
-    return NextResponse.redirect(redirectUrl);
+    const redirectResp = NextResponse.redirect(redirectUrl);
+    redirectResp.headers.set("Content-Security-Policy", csp);
+    return redirectResp;
   }
 
   return response;

@@ -2,11 +2,21 @@ services:
   api:
     build: .
     container_name: agent_api
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,noexec,nosuid
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 1024m
+    cpus: "1.5"
+    pids_limit: 256
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
     environment:
       - APP_ENV=${APP_ENV:-development}
-      - APP_SECRET_KEY=${APP_SECRET_KEY:-dev-local-only-secret-change-me}
+      - APP_SECRET_KEY=${APP_SECRET_KEY:?Set APP_SECRET_KEY in .env}
       - DEMO_MODE=${DEMO_MODE:-true}
       - ALLOW_PUBLIC_DEMO=${ALLOW_PUBLIC_DEMO:-true}
       - LIVE_TOOLS_ENABLED=${LIVE_TOOLS_ENABLED:-true}
@@ -30,7 +40,7 @@ services:
       - LANGFUSE_PUBLIC_KEY=${LANGFUSE_PUBLIC_KEY:-}
       - LANGFUSE_SECRET_KEY=${LANGFUSE_SECRET_KEY:-}
       - LANGFUSE_HOST=${LANGFUSE_HOST:-http://langfuse-web:3000}
-      - DATABASE_URL=postgresql+asyncpg://${POSTGRES_USER:-agent}:${POSTGRES_PASSWORD:-agent}@postgres:5432/${POSTGRES_DB:-agentdb}
+      - DATABASE_URL=postgresql+asyncpg://${POSTGRES_USER:-agent}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@postgres:5432/${POSTGRES_DB:-agentdb}
       - POSTGRES_SSL_MODE=${POSTGRES_SSL_MODE:-disable}
       - REDIS_URL=redis://redis:6379/0
       - REDIS_PASSWORD=${REDIS_PASSWORD:-}
@@ -68,10 +78,26 @@ services:
         NEXT_PUBLIC_SUPABASE_ANON_KEY: ${NEXT_PUBLIC_SUPABASE_ANON_KEY:-}
         NEXT_PUBLIC_REQUIRE_SUPABASE_AUTH: ${NEXT_PUBLIC_REQUIRE_SUPABASE_AUTH:-false}
     container_name: agent_web
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,noexec,nosuid
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 512m
+    cpus: "1.0"
+    pids_limit: 256
     ports:
-      - "3000:3000"
+      - "127.0.0.1:${WEB_PORT:-3000}:3000"
     environment:
       - API_INTERNAL_URL=http://api:8000
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/').then((r)=>process.exit(r.status<500?0:1)).catch(()=>process.exit(1))"]
+      interval: 15s
+      timeout: 5s
+      start_period: 15s
+      retries: 5
     depends_on:
       api:
         condition: service_healthy
@@ -82,8 +108,18 @@ services:
   ui:
     build: .
     container_name: agent_ui
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,nosuid
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 512m
+    cpus: "1.0"
+    pids_limit: 256
     ports:
-      - "8501:8501"
+      - "127.0.0.1:8501:8501"
     environment:
       - API_URL=http://api:8000
       - APP_ENV=${APP_ENV:-development}
@@ -105,9 +141,16 @@ services:
   postgres:
     image: postgres:16.8-alpine
     container_name: agent_postgres
+    tmpfs:
+      - /var/run/postgresql:size=16m
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 512m
+    cpus: "1.0"
+    pids_limit: 128
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-agent}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-agent}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
       POSTGRES_DB: ${POSTGRES_DB:-agentdb}
     volumes:
       - postgres_data:/var/lib/postgresql/data
@@ -125,6 +168,16 @@ services:
   redis:
     image: redis:7.4-alpine
     container_name: agent_redis
+    read_only: true
+    tmpfs:
+      - /tmp:size=32m,noexec,nosuid
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 256m
+    cpus: "0.5"
+    pids_limit: 64
     ports:
       - "127.0.0.1:6379:6379"
     volumes:
@@ -149,6 +202,11 @@ services:
   qdrant:
     image: qdrant/qdrant:v1.17.0
     container_name: agent_qdrant
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 512m
+    cpus: "1.0"
+    pids_limit: 128
     environment:
       QDRANT__SERVICE__API_KEY: ${QDRANT_API_KEY:-}
     ports:
