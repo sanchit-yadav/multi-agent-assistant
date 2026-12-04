@@ -1,0 +1,56 @@
+services:
+  - type: web
+    name: multi-agent-assistant-api
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    plan: free
+    healthCheckPath: /health/ready
+    preDeployCommand: uv run alembic upgrade head
+    autoDeploy: false
+    envVars:
+      - key: APP_ENV
+        value: production
+      - key: DEMO_MODE
+        value: "true"
+      - key: ALLOW_PUBLIC_DEMO
+        value: "true"
+      - key: LIVE_TOOLS_ENABLED
+        value: "true"
+      - key: MAINTENANCE_READ_ONLY
+        value: "false"
+      - key: LOG_JSON_ENABLED
+        value: "true"
+      - key: SUPABASE_JWT_AUDIENCE
+        value: authenticated
+      - key: APP_SECRET_KEY
+        sync: false
+      - key: DATABASE_URL
+        sync: false
+      - key: POSTGRES_SSL_MODE
+        value: require
+      - key: REDIS_URL
+        sync: false
+      - key: REDIS_SSL_CERT_REQS
+        value: required
+      - key: QDRANT_URL
+        sync: false
+      - key: QDRANT_API_KEY
+        sync: false
+      - key: GROQ_API_KEY
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: TAVILY_API_KEY
+        sync: false
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_ANON_KEY
+        sync: false
+      - key: SUPABASE_SERVICE_ROLE_KEY
+        sync: false
+      - key: CORS_ORIGINS
+        sync: false
+      - key: OWNER_USER_ID
+        sync: false
+      - key: SENTRY_DSN
+        sync: false

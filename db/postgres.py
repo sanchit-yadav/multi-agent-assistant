@@ -30,9 +30,9 @@ from core.logger import logger
 LEGACY_UNOWNED_USER_ID = settings.postgres.legacy_unowned_user_id
 
 
-def _build_engine_kwargs() -> dict:
+def _build_engine_kwargs(database_url: str | None = None) -> dict:
     kwargs: dict = {"echo": False}
-    db_url = settings.database_url
+    db_url = database_url or settings.database_url
     if db_url.startswith("sqlite"):
         kwargs["connect_args"] = {"timeout": settings.postgres.sqlite_connect_timeout}
         return kwargs
