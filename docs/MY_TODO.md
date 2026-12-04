@@ -36,9 +36,12 @@ Tasks you must complete directly because they require your accounts, secrets, pa
 - [ ] Tear down containers cleanly when finished testing: `docker compose down -v` (or keep running without `-v`).
 
 ## Phase 7 (Hosting & Deployment — Approval Gate)
-- [ ] Create accounts on chosen free/low-cost hosts (e.g., Vercel for Next.js frontend, Render/Fly for FastAPI + Postgres/Redis/Qdrant, or Upstash/Qdrant Cloud).
-- [ ] Populate GitHub Actions and hosting secret stores (`APP_SECRET_KEY`, API keys, Supabase keys, `DATABASE_URL`, `REDIS_URL`, `QDRANT_URL`).
-- [ ] Approve production deploy trigger once staged.
+- [ ] Review [DEPLOYMENT.md](./DEPLOYMENT.md) and [RUNBOOK.md](./RUNBOOK.md).
+- [ ] Create free-tier accounts on **Supabase** (DB + Auth), **Upstash** (Redis TLS), **Qdrant Cloud** (Free cluster), **Render** (FastAPI Docker), and **Vercel** (Next.js `frontend/`).
+- [ ] Populate Render Environment secrets (`APP_SECRET_KEY`, `DATABASE_URL`, `POSTGRES_SSL_MODE=require`, `REDIS_URL`, `REDIS_SSL_CERT_REQS=required`, `QDRANT_URL`, `QDRANT_API_KEY`, `GROQ_API_KEY`, `GEMINI_API_KEY`, `TAVILY_API_KEY`, `SUPABASE_URL`, `SUPABASE_ANON_KEY`, `SUPABASE_SERVICE_ROLE_KEY`, `OWNER_USER_ID`, `CORS_ORIGINS`, optional `SENTRY_DSN`).
+- [ ] Populate Vercel Environment variables (`NEXT_PUBLIC_*` ONLY — never service-role or API secrets).
+- [ ] Add GitHub `production` Environment Protection + Secrets (`RENDER_DEPLOY_HOOK_URL`, `VERCEL_TOKEN`, `VERCEL_ORG_ID`, `VERCEL_PROJECT_ID`, `DATABASE_URL`, etc.) per [DEPLOYMENT.md](./DEPLOYMENT.md).
+- [ ] Explicitly approve and trigger **Actions -> Production Deploy (`workflow_dispatch`)** when ready to go live; verify end-to-end links afterward.
 
 ## Phase 8 (Final Media & Cleanup)
 - [ ] Approve running the expanded 100+ query live eval benchmark with your API keys.
