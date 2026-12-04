@@ -185,6 +185,9 @@
 | `METRICS_DEFAULT_WINDOW_DAYS` | `retention` | `int` | `30` | Optional | Public | `30` | Default lookback window for GET /metrics/summary |
 | `METRICS_MAX_WINDOW_DAYS` | `retention` | `int` | `365` | Optional | Public | `365` | Upper bound on window_days in GET /metrics/summary |
 | `TELEMETRY_COST_PRECISION` | `retention` | `int` | `6` | Optional | Public | `6` | Decimal places rounded for USD cost telemetry |
+| `SENTRY_DSN` | `retention` | `str` | `(empty)` | Optional | Secret | `` | Optional Sentry DSN enabling PII-scrubbed error tracking when set |
+| `SENTRY_TRACES_SAMPLE_RATE` | `retention` | `float` | `0.1` | Optional | Public | `0.1` | Trace sampling rate passed to optional Sentry SDK |
+| `SENTRY_SEND_DEFAULT_PII` | `retention` | `bool` | `False` | Optional | Public | `false` | Whether Sentry SDK attaches default PII before scrub_sentry_event |
 | `MODEL_PRICING_JSON` | `pricing` | `str` | `{"openai/gpt-oss-120b": {"input_per_1m": 0.15...` | Optional | Public | `{"openai/gpt-oss-120b": {"input_per_1m"...` | Per-model USD per 1M input/output token rates |
 | `PRICING_DEFAULT_INPUT_PER_1M` | `pricing` | `float` | `0.2` | Optional | Public | `0.20` | Fallback input rate if model missing from MODEL_PRICING_JSON |
 | `PRICING_DEFAULT_OUTPUT_PER_1M` | `pricing` | `float` | `0.2` | Optional | Public | `0.20` | Fallback output rate if model missing from MODEL_PRICING_JSON |

@@ -12,6 +12,71 @@ _langfuse_client = None
 _langfuse_cfg: tuple[str, str, str] | None = None
 
 
+def scrub_sentry_event(event: dict, hint: dict | None = None) -> dict:
+    """Scrub auth headers, cookies, passwords, and PII from Sentry error payloads before transmission."""
+    _ = hint
+    req = event.get("request")
+    if isinstance(req, dict):
+        headers = req.get("headers")
+        if isinstance(headers, dict):
+            for k in list(headers.keys()):
+                if k.lower() in {"authorization", "cookie", "set-cookie", "x-api-key", "x-supabase-auth"}:
+                    headers[k] = "[Filtered]"
+        data = req.get("data")
+        if isinstance(data, dict):
+            for secret_key in list(data.keys()):
+                if any(tok in secret_key.lower() for tok in ("password", "token", "secret", "key", "jwt")):
+                    data[secret_key] = "[Filtered]"
+                elif isinstance(data[secret_key], str):
+                    data[secret_key] = redact_pii(data[secret_key])
+        elif isinstance(data, str):
+            req["data"] = redact_pii(data)
+
+    user_ctx = event.get("user")
+    if isinstance(user_ctx, dict):
+        user_ctx.pop("email", None)
+        user_ctx.pop("ip_address", None)
+
+    exc_block = event.get("exception")
+    if isinstance(exc_block, dict):
+        for val in exc_block.get("values") or []:
+            if isinstance(val, dict) and isinstance(val.get("value"), str):
+                val["value"] = redact_pii(val["value"])
+
+    msg = event.get("message")
+    if isinstance(msg, str):
+        event["message"] = redact_pii(msg)
+
+    return event
+
+
+def setup_error_tracking() -> bool:
+    """Optionally initialize Sentry SDK with client-side PII scrubbing when SENTRY_DSN is set."""
+    obs = settings.observability
+    dsn = (obs.sentry_dsn or "").strip()
+    if not dsn:
+        return False
+    try:
+        import sentry_sdk
+
+        sentry_sdk.init(
+            dsn=dsn,
+            environment=settings.app_env,
+            release=settings.app_version,
+            send_default_pii=obs.sentry_send_default_pii,
+            traces_sample_rate=obs.sentry_traces_sample_rate,
+            before_send=scrub_sentry_event,
+        )
+        logger.info("Sentry error tracking enabled (PII scrubbing active)")
+        return True
+    except ImportError:
+        logger.warning("SENTRY_DSN is set but sentry-sdk is not installed; skipping error tracking init")
+        return False
+    except Exception as exc:
+        logger.warning(f"Sentry init failed: {exc}")
+        return False
+
+
 def setup_langsmith():
     if not settings.langsmith_api_key:
         return

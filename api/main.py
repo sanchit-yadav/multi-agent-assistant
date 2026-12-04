@@ -34,7 +34,7 @@ from core.captcha import verify_turnstile_token
 from core.config import settings
 from core.guardrails import redact_pii, validate_user_input
 from core.logger import logger
-from core.observability import shutdown_observability, trace_request
+from core.observability import setup_error_tracking, shutdown_observability, trace_request
 from core.orchestrator import GraphExecutionError, run_graph, stream_graph
 from core.pydantic_schemas import (
     SESSION_ID_PATTERN,
@@ -145,6 +145,7 @@ def _validate_action_id(action_id: str) -> str:
 async def lifespan(app: FastAPI):
     logger.info(f"Starting [{settings.app_env}]")
     settings.validate_runtime_security()
+    setup_error_tracking()
     await require_shared_redis_in_production()
     await init_db()
     try:

@@ -353,6 +353,9 @@ class ObservabilitySettings(BaseModel):
     metrics_default_window_days: int
     metrics_max_window_days: int
     telemetry_cost_precision: int
+    sentry_dsn: str
+    sentry_traces_sample_rate: float
+    sentry_send_default_pii: bool
 
 
 def get_field_fix_url(field_name: str) -> str:
@@ -1242,6 +1245,20 @@ class Settings(BaseSettings):
         le=12,
         json_schema_extra=_meta("retention", example="6", impact="Decimal places rounded for USD cost telemetry"),
     )
+    sentry_dsn: str = Field(
+        default="",
+        json_schema_extra=_meta("retention", secret=True, example="", impact="Optional Sentry DSN enabling PII-scrubbed error tracking when set"),
+    )
+    sentry_traces_sample_rate: float = Field(
+        default=0.1,
+        ge=0.0,
+        le=1.0,
+        json_schema_extra=_meta("retention", example="0.1", impact="Trace sampling rate passed to optional Sentry SDK"),
+    )
+    sentry_send_default_pii: bool = Field(
+        default=False,
+        json_schema_extra=_meta("retention", example="false", impact="Whether Sentry SDK attaches default PII before scrub_sentry_event"),
+    )
 
     # ── Per-Model Pricing (USD per 1M tokens) ─────────────────────────────────
     model_pricing_json: str = Field(
@@ -1578,6 +1595,9 @@ class Settings(BaseSettings):
             metrics_default_window_days=self.metrics_default_window_days,
             metrics_max_window_days=self.metrics_max_window_days,
             telemetry_cost_precision=self.telemetry_cost_precision,
+            sentry_dsn=self.sentry_dsn,
+            sentry_traces_sample_rate=self.sentry_traces_sample_rate,
+            sentry_send_default_pii=self.sentry_send_default_pii,
         )
 
 
