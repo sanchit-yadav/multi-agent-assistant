@@ -9,9 +9,18 @@ services:
       - APP_SECRET_KEY=${APP_SECRET_KEY:-dev-local-only-secret-change-me}
       - DEMO_MODE=${DEMO_MODE:-true}
       - ALLOW_PUBLIC_DEMO=${ALLOW_PUBLIC_DEMO:-true}
+      - LIVE_TOOLS_ENABLED=${LIVE_TOOLS_ENABLED:-true}
+      - MAINTENANCE_READ_ONLY=${MAINTENANCE_READ_ONLY:-false}
+      - CAPTCHA_ENABLED=${CAPTCHA_ENABLED:-false}
+      - TURNSTILE_SECRET_KEY=${TURNSTILE_SECRET_KEY:-}
+      - TURNSTILE_SITE_KEY=${TURNSTILE_SITE_KEY:-}
       - USER_TOKENS=${USER_TOKENS:-}
       - OWNER_USER_ID=${OWNER_USER_ID:-}
-      - CORS_ORIGINS=${CORS_ORIGINS:-http://localhost:8501,http://127.0.0.1:8501}
+      - SUPABASE_URL=${SUPABASE_URL:-}
+      - SUPABASE_ANON_KEY=${SUPABASE_ANON_KEY:-}
+      - SUPABASE_SERVICE_ROLE_KEY=${SUPABASE_SERVICE_ROLE_KEY:-}
+      - SUPABASE_JWT_AUDIENCE=${SUPABASE_JWT_AUDIENCE:-authenticated}
+      - CORS_ORIGINS=${CORS_ORIGINS:-http://localhost:3000,http://localhost:8501,http://127.0.0.1:8501}
       - TRUSTED_PROXIES=${TRUSTED_PROXIES:-}
       - GROQ_API_KEY=${GROQ_API_KEY:-}
       - GEMINI_API_KEY=${GEMINI_API_KEY:-}
@@ -22,8 +31,12 @@ services:
       - LANGFUSE_SECRET_KEY=${LANGFUSE_SECRET_KEY:-}
       - LANGFUSE_HOST=${LANGFUSE_HOST:-http://langfuse-web:3000}
       - DATABASE_URL=postgresql+asyncpg://${POSTGRES_USER:-agent}:${POSTGRES_PASSWORD:-agent}@postgres:5432/${POSTGRES_DB:-agentdb}
+      - POSTGRES_SSL_MODE=${POSTGRES_SSL_MODE:-disable}
       - REDIS_URL=redis://redis:6379/0
+      - REDIS_PASSWORD=${REDIS_PASSWORD:-}
+      - REDIS_SSL_CERT_REQS=${REDIS_SSL_CERT_REQS:-required}
       - QDRANT_URL=http://qdrant:6333
+      - QDRANT_API_KEY=${QDRANT_API_KEY:-}
       - DEFAULT_TIMEZONE=${DEFAULT_TIMEZONE:-Asia/Kolkata}
     volumes:
       - ./auth:/app/auth:ro
@@ -96,9 +109,16 @@ services:
       - "127.0.0.1:6379:6379"
     volumes:
       - redis_data:/data
-    command: redis-server --appendonly yes --maxmemory 256mb --maxmemory-policy allkeys-lru
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-}
+    command: >
+      sh -c 'if [ -n "$$REDIS_PASSWORD" ]; then
+        exec redis-server --appendonly yes --maxmemory 256mb --maxmemory-policy allkeys-lru --requirepass "$$REDIS_PASSWORD";
+      else
+        exec redis-server --appendonly yes --maxmemory 256mb --maxmemory-policy allkeys-lru;
+      fi'
     healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
+      test: ["CMD-SHELL", "if [ -n \"$$REDIS_PASSWORD\" ]; then REDISCLI_AUTH=\"$$REDIS_PASSWORD\" redis-cli ping; else redis-cli ping; fi"]
       interval: 10s
       timeout: 5s
       retries: 5
@@ -109,6 +129,8 @@ services:
   qdrant:
     image: qdrant/qdrant:v1.17.0
     container_name: agent_qdrant
+    environment:
+      QDRANT__SERVICE__API_KEY: ${QDRANT_API_KEY:-}
     ports:
       - "127.0.0.1:6333:6333"
     volumes:

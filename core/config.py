@@ -147,6 +147,17 @@ class AuthSettings(BaseModel):
     supabase_jwks_cooldown_seconds: int
     supabase_jwt_leeway_seconds: int
     supabase_required_claims: list[str]
+    live_tools_enabled: bool
+    maintenance_read_only: bool
+    captcha_enabled: bool
+    turnstile_secret_key: str
+    turnstile_site_key: str
+    turnstile_verify_url: str
+    turnstile_timeout_seconds: float
+    idempotency_ttl_seconds: int
+    idempotency_lock_ttl_seconds: int
+    idempotency_key_pattern: str
+    allowed_recipient_domains: list[str]
 
     @property
     def resolved_supabase_jwks_url(self) -> str:
@@ -195,6 +206,16 @@ class RateLimitSettings(BaseModel):
     max_requests_per_hour: int
     guest_demo_max_per_hour: int
     window_seconds: int
+    max_concurrent_streams_per_user: int
+    daily_app_llm_calls_limit: int
+    daily_user_llm_calls_limit: int
+    daily_app_tokens_limit: int
+    daily_user_tokens_limit: int
+    daily_app_searches_limit: int
+    daily_user_searches_limit: int
+    daily_app_embeddings_limit: int
+    daily_user_embeddings_limit: int
+    spending_window_seconds: int
     pagination_default_limit: int
     pagination_max_limit: int
     ui_approvals_limit: int
@@ -204,6 +225,8 @@ class RateLimitSettings(BaseModel):
 
 class RedisSettings(BaseModel):
     url: str
+    password: str
+    ssl_cert_reqs: str
     memory_ttl_seconds: int
     cache_ttl_seconds: int
     max_messages: int
@@ -217,6 +240,7 @@ class RedisSettings(BaseModel):
 
 class PostgresSettings(BaseModel):
     database_url: str
+    ssl_mode: str
     sqlite_connect_timeout: int
     history_limit: int
     legacy_unowned_user_id: str
@@ -224,6 +248,7 @@ class PostgresSettings(BaseModel):
 
 class QdrantSettings(BaseModel):
     url: str
+    api_key: str
     collection: str
     vector_size: int
     score_threshold: float
@@ -280,10 +305,15 @@ class GuardrailSettings(BaseModel):
     error_log_max_len: int
     telemetry_input_max_len: int
     telemetry_error_max_len: int
+    audit_anonymize_ip: bool
 
 
 class RetentionSettings(BaseModel):
     log_retention_days: int
+    conversation_retention_days: int
+    vector_retention_days: int
+    idempotency_retention_days: int
+    retention_cleanup_interval_seconds: int
     langsmith_api_key: str
     langsmith_project: str
     langfuse_public_key: str
@@ -515,6 +545,54 @@ class Settings(BaseSettings):
         default="sub,exp,iss,aud",
         json_schema_extra=_meta("auth", example="sub,exp,iss,aud", impact="Comma-separated JWT claims mandatory on every Supabase token"),
     )
+    live_tools_enabled: bool = Field(
+        default=True,
+        json_schema_extra=_meta("auth", example="true", impact="Kill switch allowing real Gmail/Calendar writes when DEMO_MODE=false"),
+    )
+    maintenance_read_only: bool = Field(
+        default=False,
+        json_schema_extra=_meta("auth", example="false", impact="Kill switch rejecting mutating/chat endpoints with HTTP 503"),
+    )
+    captcha_enabled: bool = Field(
+        default=False,
+        json_schema_extra=_meta("auth", example="false", impact="Enables Cloudflare Turnstile verification on guest demo & sign-up check"),
+    )
+    turnstile_secret_key: str = Field(
+        default="",
+        json_schema_extra=_meta("auth", secret=True, example="", impact="Server-only Cloudflare Turnstile secret key"),
+    )
+    turnstile_site_key: str = Field(
+        default="",
+        json_schema_extra=_meta("auth", example="", impact="Public Cloudflare Turnstile widget site key"),
+    )
+    turnstile_verify_url: str = Field(
+        default="https://challenges.cloudflare.com/turnstile/v0/siteverify",
+        json_schema_extra=_meta("auth", example="https://challenges.cloudflare.com/turnstile/v0/siteverify", impact="Turnstile verification endpoint URL"),
+    )
+    turnstile_timeout_seconds: float = Field(
+        default=5.0,
+        gt=0,
+        le=30.0,
+        json_schema_extra=_meta("auth", example="5.0", impact="HTTP timeout for Turnstile verification request"),
+    )
+    idempotency_ttl_seconds: int = Field(
+        default=86400,
+        ge=60,
+        json_schema_extra=_meta("auth", example="86400", impact="Idempotency-Key cache lifetime in seconds"),
+    )
+    idempotency_lock_ttl_seconds: int = Field(
+        default=120,
+        ge=5,
+        json_schema_extra=_meta("auth", example="120", impact="Max age for in-flight idempotency locks"),
+    )
+    idempotency_key_pattern: str = Field(
+        default=r"^[A-Za-z0-9._-]{1,128}$",
+        json_schema_extra=_meta("auth", example=r"^[A-Za-z0-9._-]{1,128}$", impact="Regex validating Idempotency-Key HTTP headers"),
+    )
+    allowed_recipient_domains: str = Field(
+        default="",
+        json_schema_extra=_meta("auth", example="example.com", impact="Optional comma-separated email domain allowlist for live Gmail sends"),
+    )
 
     # ── LLM Providers & Agent Budgets ─────────────────────────────────────────
     groq_api_key: str = Field(
@@ -655,6 +733,57 @@ class Settings(BaseSettings):
         ge=1,
         json_schema_extra=_meta("rate_limits", example="3600", impact="Sliding/fixed window size in seconds"),
     )
+    max_concurrent_streams_per_user: int = Field(
+        default=2,
+        ge=1,
+        le=20,
+        json_schema_extra=_meta("rate_limits", example="2", impact="Max concurrent active SSE streams allowed per user"),
+    )
+    daily_app_llm_calls_limit: int = Field(
+        default=5000,
+        ge=1,
+        json_schema_extra=_meta("rate_limits", example="5000", impact="App-wide daily cap on LLM inference requests"),
+    )
+    daily_user_llm_calls_limit: int = Field(
+        default=200,
+        ge=1,
+        json_schema_extra=_meta("rate_limits", example="200", impact="Per-user daily cap on LLM inference requests"),
+    )
+    daily_app_tokens_limit: int = Field(
+        default=5000000,
+        ge=100,
+        json_schema_extra=_meta("rate_limits", example="5000000", impact="App-wide daily token spending cap"),
+    )
+    daily_user_tokens_limit: int = Field(
+        default=200000,
+        ge=100,
+        json_schema_extra=_meta("rate_limits", example="200000", impact="Per-user daily token spending cap"),
+    )
+    daily_app_searches_limit: int = Field(
+        default=2000,
+        ge=1,
+        json_schema_extra=_meta("rate_limits", example="2000", impact="App-wide daily web search cap"),
+    )
+    daily_user_searches_limit: int = Field(
+        default=100,
+        ge=1,
+        json_schema_extra=_meta("rate_limits", example="100", impact="Per-user daily web search cap"),
+    )
+    daily_app_embeddings_limit: int = Field(
+        default=5000,
+        ge=1,
+        json_schema_extra=_meta("rate_limits", example="5000", impact="App-wide daily embedding calls cap"),
+    )
+    daily_user_embeddings_limit: int = Field(
+        default=200,
+        ge=1,
+        json_schema_extra=_meta("rate_limits", example="200", impact="Per-user daily embedding calls cap"),
+    )
+    spending_window_seconds: int = Field(
+        default=86400,
+        ge=60,
+        json_schema_extra=_meta("rate_limits", example="86400", impact="Rolling/daily window seconds for spending caps"),
+    )
     pagination_default_limit: int = Field(
         default=50,
         ge=1,
@@ -686,7 +815,15 @@ class Settings(BaseSettings):
     # ── Redis Cache & Fallback ────────────────────────────────────────────────
     redis_url: str = Field(
         default="redis://localhost:6379/0",
-        json_schema_extra=_meta("redis", secret=True, example="redis://localhost:6379/0", impact="Redis connection URL for hot memory and rate limits"),
+        json_schema_extra=_meta("redis", secret=True, example="rediss://redis.example.com:6379/0", impact="Redis connection URL for hot memory, rate limits, and caps"),
+    )
+    redis_password: str = Field(
+        default="",
+        json_schema_extra=_meta("redis", secret=True, example="", impact="Optional Redis AUTH password when not embedded in REDIS_URL"),
+    )
+    redis_ssl_cert_reqs: str = Field(
+        default="required",
+        json_schema_extra=_meta("redis", example="required", impact="TLS cert verification mode ('required', 'optional', 'none') for rediss://"),
     )
     redis_memory_ttl_seconds: int = Field(
         default=3600,
@@ -739,6 +876,10 @@ class Settings(BaseSettings):
         default="sqlite+aiosqlite:///./agent.db",
         json_schema_extra=_meta("database", secret=True, example="postgresql+asyncpg://agent:pw@localhost:5432/agentdb", impact="SQLAlchemy async DB URL"),
     )
+    postgres_ssl_mode: str = Field(
+        default="prefer",
+        json_schema_extra=_meta("database", example="prefer", impact="PostgreSQL TLS mode for asyncpg ('disable', 'prefer', 'require', 'verify-full')"),
+    )
     sqlite_connect_timeout: int = Field(
         default=15,
         ge=1,
@@ -757,7 +898,11 @@ class Settings(BaseSettings):
     # ── Qdrant Vector Memory ──────────────────────────────────────────────────
     qdrant_url: str = Field(
         default="http://localhost:6333",
-        json_schema_extra=_meta("qdrant", example="http://localhost:6333", impact="Qdrant server URL for vector RAG"),
+        json_schema_extra=_meta("qdrant", example="https://cluster.cloud.qdrant.io:6333", impact="Qdrant server URL for vector RAG"),
+    )
+    qdrant_api_key: str = Field(
+        default="",
+        json_schema_extra=_meta("qdrant", secret=True, example="", impact="API key for authenticated Qdrant Cloud or self-hosted Qdrant"),
     )
     qdrant_collection: str = Field(
         default="agent_memory_v2_gemini_emb2_768",
@@ -985,12 +1130,36 @@ class Settings(BaseSettings):
         ge=50,
         json_schema_extra=_meta("guardrails", example="240", impact="Max error chars forwarded to Langfuse spans"),
     )
+    audit_anonymize_ip: bool = Field(
+        default=True,
+        json_schema_extra=_meta("guardrails", example="true", impact="Truncate/mask IPv4/IPv6 host bits when persisting audit client_ip"),
+    )
 
     # ── Observability & Retention ─────────────────────────────────────────────
     log_retention_days: int = Field(
         default=30,
         ge=0,
-        json_schema_extra=_meta("retention", example="30", impact="Days before ActionLog/ErrorLog rows are purged"),
+        json_schema_extra=_meta("retention", example="30", impact="Days before ActionLog/ErrorLog/UsageEvent rows are purged"),
+    )
+    conversation_retention_days: int = Field(
+        default=90,
+        ge=0,
+        json_schema_extra=_meta("retention", example="90", impact="Days of inactivity before stale conversations/sessions are purged"),
+    )
+    vector_retention_days: int = Field(
+        default=90,
+        ge=0,
+        json_schema_extra=_meta("retention", example="90", impact="Days of inactivity before stale Qdrant vectors are purged"),
+    )
+    idempotency_retention_days: int = Field(
+        default=2,
+        ge=0,
+        json_schema_extra=_meta("retention", example="2", impact="Days expired Idempotency-Key rows remain before cleanup"),
+    )
+    retention_cleanup_interval_seconds: int = Field(
+        default=3600,
+        ge=60,
+        json_schema_extra=_meta("retention", example="3600", impact="Seconds between background retention cleanup runs"),
     )
     langsmith_api_key: str = Field(
         default="",
@@ -1131,6 +1300,14 @@ class Settings(BaseSettings):
             and self.supabase_anon_key.strip() == self.supabase_service_role_key.strip()
         ):
             raise ConfigError("SUPABASE_SERVICE_ROLE_KEY must never match SUPABASE_ANON_KEY.")
+        r_url = self.redis_url.strip().lower()
+        if not r_url or "localhost" in r_url or "127.0.0.1" in r_url:
+            raise ConfigError(
+                "REDIS_URL must point to a shared non-localhost Redis instance when APP_ENV=production "
+                "(per-worker in-memory rate limits are disallowed in production)."
+            )
+        if self.captcha_enabled and not self.turnstile_secret_key.strip():
+            raise ConfigError("TURNSTILE_SECRET_KEY must be set when CAPTCHA_ENABLED=true in production.")
 
     @property
     def app(self) -> AppSettings:
@@ -1190,6 +1367,17 @@ class Settings(BaseSettings):
             supabase_jwks_cooldown_seconds=self.supabase_jwks_cooldown_seconds,
             supabase_jwt_leeway_seconds=self.supabase_jwt_leeway_seconds,
             supabase_required_claims=[c.strip() for c in self.supabase_required_claims.split(",") if c.strip()],
+            live_tools_enabled=self.live_tools_enabled,
+            maintenance_read_only=self.maintenance_read_only,
+            captcha_enabled=self.captcha_enabled,
+            turnstile_secret_key=self.turnstile_secret_key,
+            turnstile_site_key=self.turnstile_site_key,
+            turnstile_verify_url=self.turnstile_verify_url,
+            turnstile_timeout_seconds=self.turnstile_timeout_seconds,
+            idempotency_ttl_seconds=self.idempotency_ttl_seconds,
+            idempotency_lock_ttl_seconds=self.idempotency_lock_ttl_seconds,
+            idempotency_key_pattern=self.idempotency_key_pattern,
+            allowed_recipient_domains=[d.strip().lower() for d in self.allowed_recipient_domains.split(",") if d.strip()],
         )
 
     @property
@@ -1226,6 +1414,16 @@ class Settings(BaseSettings):
             max_requests_per_hour=self.rate_limit_max_per_hour,
             guest_demo_max_per_hour=self.guest_demo_max_per_hour,
             window_seconds=self.rate_limit_window_seconds,
+            max_concurrent_streams_per_user=self.max_concurrent_streams_per_user,
+            daily_app_llm_calls_limit=self.daily_app_llm_calls_limit,
+            daily_user_llm_calls_limit=self.daily_user_llm_calls_limit,
+            daily_app_tokens_limit=self.daily_app_tokens_limit,
+            daily_user_tokens_limit=self.daily_user_tokens_limit,
+            daily_app_searches_limit=self.daily_app_searches_limit,
+            daily_user_searches_limit=self.daily_user_searches_limit,
+            daily_app_embeddings_limit=self.daily_app_embeddings_limit,
+            daily_user_embeddings_limit=self.daily_user_embeddings_limit,
+            spending_window_seconds=self.spending_window_seconds,
             pagination_default_limit=self.pagination_default_limit,
             pagination_max_limit=self.pagination_max_limit,
             ui_approvals_limit=self.ui_approvals_limit,
@@ -1237,6 +1435,8 @@ class Settings(BaseSettings):
     def redis(self) -> RedisSettings:
         return RedisSettings(
             url=self.redis_url,
+            password=self.redis_password,
+            ssl_cert_reqs=self.redis_ssl_cert_reqs,
             memory_ttl_seconds=self.redis_memory_ttl_seconds,
             cache_ttl_seconds=self.redis_cache_ttl_seconds,
             max_messages=self.redis_max_messages,
@@ -1252,6 +1452,7 @@ class Settings(BaseSettings):
     def postgres(self) -> PostgresSettings:
         return PostgresSettings(
             database_url=self.database_url,
+            ssl_mode=self.postgres_ssl_mode,
             sqlite_connect_timeout=self.sqlite_connect_timeout,
             history_limit=self.db_history_limit,
             legacy_unowned_user_id=self.db_legacy_unowned_user_id,
@@ -1261,6 +1462,7 @@ class Settings(BaseSettings):
     def qdrant(self) -> QdrantSettings:
         return QdrantSettings(
             url=self.qdrant_url,
+            api_key=self.qdrant_api_key,
             collection=self.qdrant_collection,
             vector_size=self.qdrant_vector_size,
             score_threshold=self.qdrant_score_threshold,
@@ -1326,12 +1528,17 @@ class Settings(BaseSettings):
             error_log_max_len=self.log_error_max_len,
             telemetry_input_max_len=self.telemetry_input_max_len,
             telemetry_error_max_len=self.telemetry_error_max_len,
+            audit_anonymize_ip=self.audit_anonymize_ip,
         )
 
     @property
     def retention(self) -> RetentionSettings:
         return RetentionSettings(
             log_retention_days=self.log_retention_days,
+            conversation_retention_days=self.conversation_retention_days,
+            vector_retention_days=self.vector_retention_days,
+            idempotency_retention_days=self.idempotency_retention_days,
+            retention_cleanup_interval_seconds=self.retention_cleanup_interval_seconds,
             langsmith_api_key=self.langsmith_api_key,
             langsmith_project=self.langsmith_project,
             langfuse_public_key=self.langfuse_public_key,

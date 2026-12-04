@@ -48,6 +48,17 @@
 | `SUPABASE_JWKS_COOLDOWN_SECONDS` | `auth` | `int` | `30` | Optional | Public | `30` | Minimum seconds between JWKS force-refreshes on unknown kid |
 | `SUPABASE_JWT_LEEWAY_SECONDS` | `auth` | `int` | `30` | Optional | Public | `30` | Clock skew leeway seconds accepted on JWT exp checks |
 | `SUPABASE_REQUIRED_CLAIMS` | `auth` | `str` | `sub,exp,iss,aud` | Optional | Public | `sub,exp,iss,aud` | Comma-separated JWT claims mandatory on every Supabase token |
+| `LIVE_TOOLS_ENABLED` | `auth` | `bool` | `True` | Optional | Public | `true` | Kill switch allowing real Gmail/Calendar writes when DEMO_MODE=false |
+| `MAINTENANCE_READ_ONLY` | `auth` | `bool` | `False` | Optional | Public | `false` | Kill switch rejecting mutating/chat endpoints with HTTP 503 |
+| `CAPTCHA_ENABLED` | `auth` | `bool` | `False` | Optional | Public | `false` | Enables Cloudflare Turnstile verification on guest demo & sign-up check |
+| `TURNSTILE_SECRET_KEY` | `auth` | `str` | `(empty)` | Optional | Secret | `` | Server-only Cloudflare Turnstile secret key |
+| `TURNSTILE_SITE_KEY` | `auth` | `str` | `` | Optional | Public | `` | Public Cloudflare Turnstile widget site key |
+| `TURNSTILE_VERIFY_URL` | `auth` | `str` | `https://challenges.cloudflare.com/turnstile/v...` | Optional | Public | `https://challenges.cloudflare.com/turns...` | Turnstile verification endpoint URL |
+| `TURNSTILE_TIMEOUT_SECONDS` | `auth` | `float` | `5.0` | Optional | Public | `5.0` | HTTP timeout for Turnstile verification request |
+| `IDEMPOTENCY_TTL_SECONDS` | `auth` | `int` | `86400` | Optional | Public | `86400` | Idempotency-Key cache lifetime in seconds |
+| `IDEMPOTENCY_LOCK_TTL_SECONDS` | `auth` | `int` | `120` | Optional | Public | `120` | Max age for in-flight idempotency locks |
+| `IDEMPOTENCY_KEY_PATTERN` | `auth` | `str` | `^[A-Za-z0-9._-]{1,128}$` | Optional | Public | `^[A-Za-z0-9._-]{1,128}$` | Regex validating Idempotency-Key HTTP headers |
+| `ALLOWED_RECIPIENT_DOMAINS` | `auth` | `str` | `` | Optional | Public | `example.com` | Optional comma-separated email domain allowlist for live Gmail sends |
 | `GROQ_API_KEY` | `llm` | `str` | `(required)` | Required | Secret | `gsk_...` | Primary Groq LLM & router inference fails without it |
 | `GEMINI_API_KEY` | `llm` | `str` | `(required)` | Required | Secret | `AIza...` | Gemini fallback inference and embeddings fail without it |
 | `GROQ_MODEL` | `llm` | `str` | `openai/gpt-oss-120b` | Optional | Public | `openai/gpt-oss-120b` | Primary Groq model ID |
@@ -74,12 +85,24 @@
 | `RATE_LIMIT_MAX_PER_HOUR` | `rate_limits` | `int` | `50` | Optional | Public | `50` | Per-user and per-IP request cap per window |
 | `GUEST_DEMO_MAX_PER_HOUR` | `rate_limits` | `int` | `10` | Optional | Public | `10` | Per-IP hourly cap on POST /auth/demo guest session creation |
 | `RATE_LIMIT_WINDOW_SECONDS` | `rate_limits` | `int` | `3600` | Optional | Public | `3600` | Sliding/fixed window size in seconds |
+| `MAX_CONCURRENT_STREAMS_PER_USER` | `rate_limits` | `int` | `2` | Optional | Public | `2` | Max concurrent active SSE streams allowed per user |
+| `DAILY_APP_LLM_CALLS_LIMIT` | `rate_limits` | `int` | `5000` | Optional | Public | `5000` | App-wide daily cap on LLM inference requests |
+| `DAILY_USER_LLM_CALLS_LIMIT` | `rate_limits` | `int` | `200` | Optional | Public | `200` | Per-user daily cap on LLM inference requests |
+| `DAILY_APP_TOKENS_LIMIT` | `rate_limits` | `int` | `5000000` | Optional | Public | `5000000` | App-wide daily token spending cap |
+| `DAILY_USER_TOKENS_LIMIT` | `rate_limits` | `int` | `200000` | Optional | Public | `200000` | Per-user daily token spending cap |
+| `DAILY_APP_SEARCHES_LIMIT` | `rate_limits` | `int` | `2000` | Optional | Public | `2000` | App-wide daily web search cap |
+| `DAILY_USER_SEARCHES_LIMIT` | `rate_limits` | `int` | `100` | Optional | Public | `100` | Per-user daily web search cap |
+| `DAILY_APP_EMBEDDINGS_LIMIT` | `rate_limits` | `int` | `5000` | Optional | Public | `5000` | App-wide daily embedding calls cap |
+| `DAILY_USER_EMBEDDINGS_LIMIT` | `rate_limits` | `int` | `200` | Optional | Public | `200` | Per-user daily embedding calls cap |
+| `SPENDING_WINDOW_SECONDS` | `rate_limits` | `int` | `86400` | Optional | Public | `86400` | Rolling/daily window seconds for spending caps |
 | `PAGINATION_DEFAULT_LIMIT` | `rate_limits` | `int` | `50` | Optional | Public | `50` | Default page size on /approvals and /logs/* |
 | `PAGINATION_MAX_LIMIT` | `rate_limits` | `int` | `200` | Optional | Public | `200` | Hard cap on API query limit parameter |
 | `UI_APPROVALS_LIMIT` | `rate_limits` | `int` | `20` | Optional | Public | `20` | Pending approvals fetched by developer UI |
 | `UI_ACTION_LOGS_LIMIT` | `rate_limits` | `int` | `50` | Optional | Public | `50` | Action log rows fetched by developer UI |
 | `UI_ERROR_LOGS_LIMIT` | `rate_limits` | `int` | `30` | Optional | Public | `30` | Error log rows fetched by developer UI |
-| `REDIS_URL` | `redis` | `str` | `(dev placeholder only)` | Optional | Secret | `redis://localhost:6379/0` | Redis connection URL for hot memory and rate limits |
+| `REDIS_URL` | `redis` | `str` | `(dev placeholder only)` | Optional | Secret | `rediss://redis.example.com:6379/0` | Redis connection URL for hot memory, rate limits, and caps |
+| `REDIS_PASSWORD` | `redis` | `str` | `(empty)` | Optional | Secret | `` | Optional Redis AUTH password when not embedded in REDIS_URL |
+| `REDIS_SSL_CERT_REQS` | `redis` | `str` | `required` | Optional | Public | `required` | TLS cert verification mode ('required', 'optional', 'none') for rediss:// |
 | `REDIS_MEMORY_TTL_SECONDS` | `redis` | `int` | `3600` | Optional | Public | `3600` | Hot session cache TTL in seconds |
 | `REDIS_CACHE_TTL_SECONDS` | `redis` | `int` | `300` | Optional | Public | `300` | General Redis cache TTL |
 | `REDIS_MAX_MESSAGES` | `redis` | `int` | `20` | Optional | Public | `20` | Max turns kept per session/agent in Redis |
@@ -90,10 +113,12 @@
 | `REDIS_CLOSE_TIMEOUT` | `redis` | `float` | `1.0` | Optional | Public | `1.0` | Shutdown wait when closing Redis pool |
 | `REDIS_FALLBACK_LOCK_CAP` | `redis` | `int` | `64` | Optional | Public | `64` | Max per-event-loop fallback locks cached |
 | `DATABASE_URL` | `database` | `str` | `(dev placeholder only)` | Optional | Secret | `postgresql+asyncpg://agent:pw@localhost...` | SQLAlchemy async DB URL |
+| `POSTGRES_SSL_MODE` | `database` | `str` | `prefer` | Optional | Public | `prefer` | PostgreSQL TLS mode for asyncpg ('disable', 'prefer', 'require', 'verify-full') |
 | `SQLITE_CONNECT_TIMEOUT` | `database` | `int` | `15` | Optional | Public | `15` | SQLite busy lock timeout seconds |
 | `DB_HISTORY_LIMIT` | `database` | `int` | `20` | Optional | Public | `20` | Default recent messages loaded from DB |
 | `DB_LEGACY_UNOWNED_USER_ID` | `database` | `str` | `__legacy_unowned__` | Optional | Public | `__legacy_unowned__` | Owner sentinel assigned to pre-Phase-2 unowned rows |
-| `QDRANT_URL` | `qdrant` | `str` | `http://localhost:6333` | Optional | Public | `http://localhost:6333` | Qdrant server URL for vector RAG |
+| `QDRANT_URL` | `qdrant` | `str` | `http://localhost:6333` | Optional | Public | `https://cluster.cloud.qdrant.io:6333` | Qdrant server URL for vector RAG |
+| `QDRANT_API_KEY` | `qdrant` | `str` | `(empty)` | Optional | Secret | `` | API key for authenticated Qdrant Cloud or self-hosted Qdrant |
 | `QDRANT_COLLECTION` | `qdrant` | `str` | `agent_memory_v2_gemini_emb2_768` | Optional | Public | `agent_memory_v2_gemini_emb2_768` | Versioned Qdrant collection name |
 | `QDRANT_VECTOR_SIZE` | `qdrant` | `int` | `768` | Optional | Public | `768` | Embedding vector dimension |
 | `QDRANT_SCORE_THRESHOLD` | `qdrant` | `float` | `0.7` | Optional | Public | `0.70` | Minimum cosine similarity for memory recall |
@@ -138,7 +163,12 @@
 | `LOG_ERROR_MAX_LEN` | `guardrails` | `int` | `240` | Optional | Public | `240` | Max chars persisted in ErrorLog error |
 | `TELEMETRY_INPUT_MAX_LEN` | `guardrails` | `int` | `500` | Optional | Public | `500` | Max chars forwarded to Langfuse spans |
 | `TELEMETRY_ERROR_MAX_LEN` | `guardrails` | `int` | `240` | Optional | Public | `240` | Max error chars forwarded to Langfuse spans |
-| `LOG_RETENTION_DAYS` | `retention` | `int` | `30` | Optional | Public | `30` | Days before ActionLog/ErrorLog rows are purged |
+| `AUDIT_ANONYMIZE_IP` | `guardrails` | `bool` | `True` | Optional | Public | `true` | Truncate/mask IPv4/IPv6 host bits when persisting audit client_ip |
+| `LOG_RETENTION_DAYS` | `retention` | `int` | `30` | Optional | Public | `30` | Days before ActionLog/ErrorLog/UsageEvent rows are purged |
+| `CONVERSATION_RETENTION_DAYS` | `retention` | `int` | `90` | Optional | Public | `90` | Days of inactivity before stale conversations/sessions are purged |
+| `VECTOR_RETENTION_DAYS` | `retention` | `int` | `90` | Optional | Public | `90` | Days of inactivity before stale Qdrant vectors are purged |
+| `IDEMPOTENCY_RETENTION_DAYS` | `retention` | `int` | `2` | Optional | Public | `2` | Days expired Idempotency-Key rows remain before cleanup |
+| `RETENTION_CLEANUP_INTERVAL_SECONDS` | `retention` | `int` | `3600` | Optional | Public | `3600` | Seconds between background retention cleanup runs |
 | `LANGSMITH_API_KEY` | `retention` | `str` | `(empty)` | Optional | Secret | `` | Enables LangSmith tracing when set |
 | `LANGSMITH_PROJECT` | `retention` | `str` | `multi-agent-assistant` | Optional | Public | `multi-agent-assistant` | LangSmith project namespace |
 | `LANGFUSE_PUBLIC_KEY` | `retention` | `str` | `(empty)` | Optional | Secret | `` | Enables Langfuse v4 tracing spans when paired with secret key |
