@@ -192,8 +192,10 @@ def test_alembic_upgrade_head_creates_all_tables(tmp_path):
         "pending_actions",
         "chat_sessions",
         "usage_events",
+        "idempotency_keys",
         "alembic_version",
     } <= tables
+    command.check(cfg)
 
 
 def test_logs_and_approvals_pagination_offset(monkeypatch):
