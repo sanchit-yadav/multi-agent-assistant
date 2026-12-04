@@ -80,7 +80,9 @@ jobs:
           GEMINI_API_KEY: dummy-ci-key
           TAVILY_API_KEY: dummy-ci-key
           DATABASE_URL: postgresql+asyncpg://agent:ci_postgres_password@localhost:5432/agentdb
-        run: uv run alembic upgrade head
+        run: |
+          uv run alembic upgrade head
+          uv run alembic check
 
       - name: Run unit and service integration tests with coverage threshold
         env:

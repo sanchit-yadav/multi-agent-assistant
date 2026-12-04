@@ -5,7 +5,7 @@ from core.config import settings
 from core.logger import logger
 
 _qdrant_client = None
-_qdrant_client_key: tuple[str, int] | None = None
+_qdrant_client_key: tuple[str, str, int] | None = None
 _genai_client = None
 _genai_api_key: str | None = None
 
@@ -29,19 +29,23 @@ async def get_qdrant():
     from qdrant_client import AsyncQdrantClient
 
     loop_id = id(asyncio.get_running_loop())
-    target_key = (settings.qdrant_url, loop_id)
+    q_cfg = settings.qdrant
+    target_key = (q_cfg.url, q_cfg.api_key, loop_id)
     if _qdrant_client is None or _qdrant_client_key != target_key:
         # Close only if belonging to the same live event loop
-        if _qdrant_client is not None and _qdrant_client_key and _qdrant_client_key[1] == loop_id:
+        if _qdrant_client is not None and _qdrant_client_key and _qdrant_client_key[2] == loop_id:
             try:
-                await asyncio.wait_for(_qdrant_client.close(), timeout=settings.qdrant.close_timeout)
+                await asyncio.wait_for(_qdrant_client.close(), timeout=q_cfg.close_timeout)
             except Exception:
                 pass
-        _qdrant_client = AsyncQdrantClient(
-            url=settings.qdrant_url,
-            timeout=settings.qdrant.client_timeout,
-            check_compatibility=False,
-        )
+        client_kwargs: dict = {
+            "url": q_cfg.url,
+            "timeout": q_cfg.client_timeout,
+            "check_compatibility": False,
+        }
+        if q_cfg.api_key:
+            client_kwargs["api_key"] = q_cfg.api_key
+        _qdrant_client = AsyncQdrantClient(**client_kwargs)
         _qdrant_client_key = target_key
     return _qdrant_client
 
@@ -54,7 +58,7 @@ async def close_qdrant():
         key = _qdrant_client_key
         _qdrant_client = None
         _qdrant_client_key = None
-        if key and key[1] == loop_id:
+        if key and key[2] == loop_id:
             try:
                 await asyncio.wait_for(client.close(), timeout=settings.qdrant.close_timeout)
             except Exception:

@@ -33,15 +33,19 @@ MAX_MESSAGES = settings.redis.max_messages
 MAX_FALLBACK_KEYS = settings.redis.max_fallback_keys
 REDIS_BACKOFF_SECONDS = settings.redis.backoff_seconds
 
-_ATOMIC_INCR_SCRIPT = """
-local current = redis.call('INCR', KEYS[1])
-if current == 1 then
-    redis.call('EXPIRE', KEYS[1], tonumber(ARGV[1]))
-elseif redis.call('TTL', KEYS[1]) == -1 then
-    redis.call('EXPIRE', KEYS[1], tonumber(ARGV[1]))
-end
-return current
-"""
+
+def _build_redis_client_kwargs(redis_cfg) -> dict:
+    kwargs: dict = {
+        "encoding": "utf-8",
+        "decode_responses": True,
+        "socket_connect_timeout": redis_cfg.socket_connect_timeout,
+        "socket_timeout": redis_cfg.socket_timeout,
+    }
+    if redis_cfg.password:
+        kwargs["password"] = redis_cfg.password
+    if redis_cfg.url.strip().lower().startswith("rediss://") and redis_cfg.ssl_cert_reqs:
+        kwargs["ssl_cert_reqs"] = redis_cfg.ssl_cert_reqs
+    return kwargs
 
 
 async def get_redis():
@@ -49,17 +53,25 @@ async def get_redis():
     if time.monotonic() < _redis_retry_after:
         raise ConnectionError("Redis in fallback cooldown")
     loop_id = id(asyncio.get_running_loop())
-    target_key = (settings.redis_url, loop_id)
+    redis_cfg = settings.redis
+    target_key = (redis_cfg.url, redis_cfg.password, redis_cfg.ssl_cert_reqs, loop_id)
     if _redis is None or _redis_key != target_key:
         _redis = aioredis.from_url(
-            settings.redis_url,
-            encoding="utf-8",
-            decode_responses=True,
-            socket_connect_timeout=settings.redis.socket_connect_timeout,
-            socket_timeout=settings.redis.socket_timeout,
+            redis_cfg.url,
+            **_build_redis_client_kwargs(redis_cfg),
         )
         _redis_key = target_key
     return _redis
+
+
+async def require_shared_redis_in_production() -> None:
+    """Fail fast in production if shared Redis is unreachable (never silently degrade across workers)."""
+    if not settings.is_production:
+        return
+    r = await get_redis()
+    pong = await r.ping()
+    if not pong:
+        raise RuntimeError("Shared Redis ping returned empty response in production.")
 
 
 def _log_redis_fallback(exc: Exception):
@@ -176,12 +188,31 @@ async def get_rate_limit_count(bucket_key: str) -> int:
             return count
 
 
+_ATOMIC_INCR_BY_SCRIPT = """
+local delta = tonumber(ARGV[1])
+local win = tonumber(ARGV[2])
+local current = redis.call('INCRBY', KEYS[1], delta)
+if current == delta or redis.call('TTL', KEYS[1]) == -1 then
+    redis.call('EXPIRE', KEYS[1], win)
+end
+return current
+"""
+
+
 async def increment_rate_limit(bucket_key: str, window: int | None = None) -> int:
+    return await increment_counter_by(bucket_key, 1, window=window)
+
+
+async def increment_counter_by(bucket_key: str, amount: int = 1, window: int | None = None) -> int:
     win = window if window is not None else settings.rate_limit.window_seconds
     key = f"rl:{bucket_key}"
+    delta = max(0, int(amount))
     try:
         r = await get_redis()
-        result = await r.eval(_ATOMIC_INCR_SCRIPT, 1, key, win)
+        if delta == 0:
+            val = await r.get(key)
+            return int(val) if val else 0
+        result = await r.eval(_ATOMIC_INCR_BY_SCRIPT, 1, key, delta, win)
         return int(result)
     except Exception as e:
         _log_redis_fallback(e)
@@ -190,9 +221,51 @@ async def increment_rate_limit(bucket_key: str, window: int | None = None) -> in
             _evict_expired(_fallback_rl, now)
             entry = _fallback_rl.get(key)
             if not entry or now > entry[0]:
-                _fallback_rl[key] = (now + win, 1)
-                return 1
+                _fallback_rl[key] = (now + win, delta)
+                return delta
             expires_at, count = entry
-            new_count = count + 1
+            new_count = count + delta
             _fallback_rl[key] = (expires_at, new_count)
             return new_count
+
+
+async def decrement_counter(bucket_key: str) -> int:
+    key = f"rl:{bucket_key}"
+    try:
+        r = await get_redis()
+        val = await r.decr(key)
+        if int(val) <= 0:
+            await r.delete(key)
+            return 0
+        return int(val)
+    except Exception as e:
+        _log_redis_fallback(e)
+        async with _get_fallback_lock():
+            entry = _fallback_rl.get(key)
+            if not entry:
+                return 0
+            expires_at, count = entry
+            new_count = max(0, count - 1)
+            if new_count == 0:
+                _fallback_rl.pop(key, None)
+            else:
+                _fallback_rl[key] = (expires_at, new_count)
+            return new_count
+
+
+async def get_runtime_flag_override(flag_name: str) -> bool | None:
+    """Optional Redis override (`flag:<name>` -> 'true'/'false') allowing kill-switch flips without redeploy."""
+    key = f"flag:{flag_name}"
+    try:
+        r = await get_redis()
+        raw = await r.get(key)
+        if raw is None:
+            return None
+        low = str(raw).strip().lower()
+        if low in ("true", "1", "yes", "on"):
+            return True
+        if low in ("false", "0", "no", "off"):
+            return False
+    except Exception:
+        return None
+    return None

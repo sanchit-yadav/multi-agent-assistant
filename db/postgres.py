@@ -1,4 +1,5 @@
 import math
+import ssl
 from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import (
@@ -17,6 +18,7 @@ from sqlalchemy import (
     text,
     update,
 )
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.orm import DeclarativeBase
 from sqlalchemy.sql import func
@@ -27,10 +29,27 @@ from core.logger import logger
 
 LEGACY_UNOWNED_USER_ID = settings.postgres.legacy_unowned_user_id
 
-_engine_kwargs = {"echo": False}
-if settings.database_url.startswith("sqlite"):
-    _engine_kwargs["connect_args"] = {"timeout": settings.postgres.sqlite_connect_timeout}
 
+def _build_engine_kwargs() -> dict:
+    kwargs: dict = {"echo": False}
+    db_url = settings.database_url
+    if db_url.startswith("sqlite"):
+        kwargs["connect_args"] = {"timeout": settings.postgres.sqlite_connect_timeout}
+        return kwargs
+    if "asyncpg" in db_url:
+        ssl_mode = settings.postgres.ssl_mode.strip().lower()
+        if ssl_mode == "disable":
+            kwargs["connect_args"] = {"ssl": False}
+        elif ssl_mode in ("require", "verify-ca", "verify-full"):
+            ctx = ssl.create_default_context()
+            if ssl_mode == "require":
+                ctx.check_hostname = False
+                ctx.verify_mode = ssl.CERT_NONE
+            kwargs["connect_args"] = {"ssl": ctx}
+    return kwargs
+
+
+_engine_kwargs = _build_engine_kwargs()
 engine = create_async_engine(settings.database_url, **_engine_kwargs)
 AsyncSessionLocal = async_sessionmaker(bind=engine, class_=AsyncSession, expire_on_commit=False)
 
@@ -84,6 +103,8 @@ class ActionLog(Base):
     action     = Column(String(100))
     detail     = Column(Text, default="")
     status     = Column(String(20), default="success")
+    request_id = Column(String(64), index=True, nullable=False, default="-", server_default="-")
+    client_ip  = Column(String(64), nullable=False, default="", server_default="")
     created_at = Column(UTCDateTime(), server_default=func.now())
 
 
@@ -110,9 +131,28 @@ class PendingAction(Base):
     preview      = Column(Text, nullable=False)
     status       = Column(String(20), nullable=False, default="pending", index=True)
     result_text  = Column(Text, default="")
+    request_id   = Column(String(64), index=True, nullable=False, default="-", server_default="-")
+    client_ip    = Column(String(64), nullable=False, default="", server_default="")
     created_at   = Column(UTCDateTime(), server_default=func.now())
     expires_at   = Column(UTCDateTime(), nullable=False)
     resolved_at  = Column(UTCDateTime(), nullable=True)
+
+
+class IdempotencyRecord(Base):
+    __tablename__ = "idempotency_keys"
+    __table_args__ = (
+        UniqueConstraint("user_id", "endpoint", "idempotency_key", name="uq_idempotency_user_ep_key"),
+    )
+    id              = Column(Integer, primary_key=True, autoincrement=True)
+    user_id         = Column(String(128), index=True, nullable=False)
+    endpoint        = Column(String(64), nullable=False)
+    idempotency_key = Column(String(128), nullable=False)
+    request_hash    = Column(String(64), nullable=False)
+    status          = Column(String(20), nullable=False, default="in_progress", server_default="in_progress")
+    status_code     = Column(Integer, nullable=False, default=200, server_default="200")
+    response_json   = Column(Text, nullable=False, default="", server_default="")
+    created_at      = Column(UTCDateTime(), server_default=func.now())
+    expires_at      = Column(UTCDateTime(), index=True, nullable=False)
 
 
 class ChatSession(Base):
@@ -147,22 +187,25 @@ class UsageEvent(Base):
 
 
 async def _ensure_user_id_columns(conn):
-    """Safely migrates pre-Phase-2 tables by assigning legacy unowned rows to __legacy_unowned__."""
+    """Safely migrates legacy SQLite/Postgres tables when started without running alembic."""
     dialect = conn.dialect.name
-    for table in ("conversation_histories", "action_logs", "error_logs"):
+    alters = [
+        ("conversation_histories", "user_id", f"VARCHAR(128) NOT NULL DEFAULT '{LEGACY_UNOWNED_USER_ID}'"),
+        ("action_logs", "user_id", f"VARCHAR(128) NOT NULL DEFAULT '{LEGACY_UNOWNED_USER_ID}'"),
+        ("error_logs", "user_id", f"VARCHAR(128) NOT NULL DEFAULT '{LEGACY_UNOWNED_USER_ID}'"),
+        ("action_logs", "request_id", "VARCHAR(64) NOT NULL DEFAULT '-'"),
+        ("action_logs", "client_ip", "VARCHAR(64) NOT NULL DEFAULT ''"),
+        ("pending_actions", "request_id", "VARCHAR(64) NOT NULL DEFAULT '-'"),
+        ("pending_actions", "client_ip", "VARCHAR(64) NOT NULL DEFAULT ''"),
+    ]
+    for table, col, ddl in alters:
         if dialect == "sqlite":
             cols = (await conn.execute(text(f"PRAGMA table_info({table})"))).fetchall()
             col_names = {c[1] for c in cols}
-            if "user_id" not in col_names:
-                await conn.execute(
-                    text(f"ALTER TABLE {table} ADD COLUMN user_id VARCHAR(128) NOT NULL DEFAULT '{LEGACY_UNOWNED_USER_ID}'")
-                )
+            if col not in col_names:
+                await conn.execute(text(f"ALTER TABLE {table} ADD COLUMN {col} {ddl}"))
         else:
-            await conn.execute(
-                text(
-                    f"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS user_id VARCHAR(128) NOT NULL DEFAULT '{LEGACY_UNOWNED_USER_ID}'"
-                )
-            )
+            await conn.execute(text(f"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS {col} {ddl}"))
 
 
 async def init_db():
@@ -229,6 +272,8 @@ async def save_action_log(
     action: str,
     detail: str = "",
     status: str = "success",
+    request_id: str = "-",
+    client_ip: str = "",
 ):
     db.add(
         ActionLog(
@@ -238,6 +283,8 @@ async def save_action_log(
             action=action,
             detail=redact_pii(detail, max_len=settings.guardrails.action_detail_max_len),
             status=status,
+            request_id=request_id or "-",
+            client_ip=client_ip or "",
         )
     )
 
@@ -283,6 +330,8 @@ async def create_pending_action(
     payload_json: str,
     preview: str,
     ttl_minutes: int | None = None,
+    request_id: str = "-",
+    client_ip: str = "",
 ) -> PendingAction:
     ttl = ttl_minutes if ttl_minutes is not None else settings.pending_action_ttl_minutes
     now = datetime.now(UTC)
@@ -295,6 +344,8 @@ async def create_pending_action(
         payload_json=payload_json,
         preview=preview,
         status="pending",
+        request_id=request_id or "-",
+        client_ip=client_ip or "",
         created_at=now,
         expires_at=now + timedelta(minutes=ttl),
     )
@@ -893,6 +944,7 @@ async def delete_all_user_data(db: AsyncSession, user_id: str) -> dict[str, int]
     r_act = await db.execute(delete(ActionLog).where(ActionLog.user_id == user_id))
     r_err = await db.execute(delete(ErrorLog).where(ErrorLog.user_id == user_id))
     r_usage = await db.execute(delete(UsageEvent).where(UsageEvent.user_id == user_id))
+    r_idem = await db.execute(delete(IdempotencyRecord).where(IdempotencyRecord.user_id == user_id))
     return {
         "db_history": r_hist.rowcount or 0,
         "db_sessions": r_sess.rowcount or 0,
@@ -900,4 +952,79 @@ async def delete_all_user_data(db: AsyncSession, user_id: str) -> dict[str, int]
         "db_action_logs": r_act.rowcount or 0,
         "db_error_logs": r_err.rowcount or 0,
         "db_usage_events": r_usage.rowcount or 0,
+        "db_idempotency_keys": r_idem.rowcount or 0,
     }
+
+
+async def acquire_idempotency_key(
+    user_id: str, endpoint: str, key: str, request_hash: str
+) -> tuple[str, IdempotencyRecord | None]:
+    """
+    Atomically claims an Idempotency-Key for execution in an isolated transaction.
+    Returns ('acquired', row) | ('replay', row) | ('conflict', None) | ('in_progress', None).
+    """
+    now = datetime.now(UTC)
+    exp = now + timedelta(seconds=settings.auth.idempotency_ttl_seconds)
+    lock_cutoff = now - timedelta(seconds=settings.auth.idempotency_lock_ttl_seconds)
+
+    for _ in range(2):
+        async with AsyncSessionLocal() as db:
+            row = IdempotencyRecord(
+                user_id=user_id,
+                endpoint=endpoint,
+                idempotency_key=key,
+                request_hash=request_hash,
+                status="in_progress",
+                status_code=200,
+                response_json="",
+                created_at=now,
+                expires_at=exp,
+            )
+            db.add(row)
+            try:
+                await db.commit()
+                await db.refresh(row)
+                return "acquired", row
+            except IntegrityError:
+                await db.rollback()
+
+            existing = (
+                await db.execute(
+                    select(IdempotencyRecord).where(
+                        IdempotencyRecord.user_id == user_id,
+                        IdempotencyRecord.endpoint == endpoint,
+                        IdempotencyRecord.idempotency_key == key,
+                    )
+                )
+            ).scalar_one_or_none()
+            if existing is None:
+                continue
+
+            if existing.expires_at <= now or (existing.status == "in_progress" and existing.created_at <= lock_cutoff):
+                await db.execute(delete(IdempotencyRecord).where(IdempotencyRecord.id == existing.id))
+                await db.commit()
+                continue
+
+            if existing.request_hash != request_hash:
+                return "conflict", None
+            if existing.status == "completed":
+                return "replay", existing
+            return "in_progress", None
+
+    return "in_progress", None
+
+
+async def complete_idempotency_key(record_id: int, status_code: int, response_json: str) -> None:
+    async with AsyncSessionLocal() as db:
+        await db.execute(
+            update(IdempotencyRecord)
+            .where(IdempotencyRecord.id == record_id)
+            .values(status="completed", status_code=status_code, response_json=response_json)
+        )
+        await db.commit()
+
+
+async def release_idempotency_key(record_id: int) -> None:
+    async with AsyncSessionLocal() as db:
+        await db.execute(delete(IdempotencyRecord).where(IdempotencyRecord.id == record_id))
+        await db.commit()
