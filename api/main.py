@@ -24,12 +24,13 @@ from sqlalchemy import select
 
 from core.auth import (
     AuthenticatedUser,
-    can_use_real_google_tools,
+    can_use_real_google_tools,  # noqa: F401
     delete_supabase_auth_user,
     extract_client_ip,
     get_current_user,
     issue_demo_token,
 )
+from core.captcha import verify_turnstile_token
 from core.config import settings
 from core.guardrails import redact_pii, validate_user_input
 from core.logger import logger
@@ -60,15 +61,30 @@ from core.pydantic_schemas import (
     SessionSummaryOut,
 )
 from core.request_context import get_request_id, reset_request_context, set_request_context
+from core.retention import retention_worker, run_retention_cleanup
+from core.security import (
+    acquire_stream_slot,
+    anonymize_client_ip,
+    can_use_real_google_tools_effective,
+    check_spending_caps,
+    get_effective_runtime_flags,
+    get_spending_status,
+    hash_request_payload,
+    record_spending,
+    release_stream_slot,
+    validate_live_email_recipient,
+)
 from db.postgres import (
     AsyncSessionLocal,
     PendingAction,
+    acquire_idempotency_key,
     cancel_pending_action,
     check_postgres_health,
     claim_pending_action_for_execution,
     clear_session_history,
     clear_user_pending_actions,
     close_db,
+    complete_idempotency_key,
     create_pending_action,
     delete_all_user_data,
     delete_chat_session,
@@ -82,7 +98,8 @@ from db.postgres import (
     list_pending_actions,
     list_session_messages,
     list_user_sessions,
-    purge_expired_logs,
+    purge_expired_logs,  # noqa: F401
+    release_idempotency_key,
     rename_chat_session,
     save_action_log,
     save_error_log,
@@ -97,6 +114,7 @@ from db.redis_client import (
     close_redis,
     get_rate_limit_count,
     increment_rate_limit,
+    require_shared_redis_in_production,
 )
 from tools.maps_tool import close_async_maps_session, close_maps_session
 
@@ -127,22 +145,30 @@ def _validate_action_id(action_id: str) -> str:
 async def lifespan(app: FastAPI):
     logger.info(f"Starting [{settings.app_env}]")
     settings.validate_runtime_security()
+    await require_shared_redis_in_production()
     await init_db()
     try:
-        async with AsyncSessionLocal() as db:
-            purged = await purge_expired_logs(db)
-            await db.commit()
-            if purged:
-                logger.info(f"Purged {purged} expired log rows")
+        purge_stats = await run_retention_cleanup()
+        if any(purge_stats.values()):
+            logger.info(f"Initial retention cleanup: {purge_stats}")
     except Exception as e:
-        logger.warning(f"Log retention purge skipped: {e}")
+        logger.warning(f"Retention cleanup skipped: {e}")
     try:
         from db.qdrant_client import ensure_collection
 
         await ensure_collection()
     except Exception as e:
         logger.warning(f"Qdrant init skipped: {e}")
+
+    stop_retention = asyncio.Event()
+    retention_task = asyncio.create_task(retention_worker(stop_retention))
     yield
+    stop_retention.set()
+    retention_task.cancel()
+    try:
+        await retention_task
+    except asyncio.CancelledError:
+        pass
     if _background_tasks:
         await asyncio.gather(*_background_tasks, return_exceptions=True)
     shutdown_observability()
@@ -165,8 +191,15 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.cors.origins,
     allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
-    allow_headers=["Authorization", "Content-Type", "X-Auth-Token", settings.observability.request_id_header],
-    expose_headers=[settings.observability.request_id_header],
+    allow_headers=[
+        "Authorization",
+        "Content-Type",
+        "X-Auth-Token",
+        "Idempotency-Key",
+        "X-Turnstile-Token",
+        settings.observability.request_id_header,
+    ],
+    expose_headers=[settings.observability.request_id_header, "Idempotency-Replayed"],
 )
 
 _SAFE_REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
@@ -199,9 +232,28 @@ def _to_pending_out(row: PendingAction) -> PendingActionOut:
         preview=row.preview,
         status=row.status,
         result_text=row.result_text or "",
+        request_id=getattr(row, "request_id", "-") or "-",
+        client_ip=getattr(row, "client_ip", "") or "",
         created_at=row.created_at.isoformat() if row.created_at else "",
         expires_at=row.expires_at.isoformat() if row.expires_at else "",
     )
+
+
+def _parse_idempotency_key(http_request: Request) -> str | None:
+    raw = (http_request.headers.get("Idempotency-Key") or "").strip()
+    if not raw:
+        return None
+    if not re.fullmatch(settings.auth.idempotency_key_pattern, raw):
+        raise HTTPException(status_code=422, detail="Invalid Idempotency-Key header format.")
+    return raw
+
+
+def _enforce_maintenance_writable(flags: dict[str, bool]) -> None:
+    if flags.get("maintenance_read_only"):
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Service is temporarily in read-only maintenance mode.",
+        )
 
 
 async def check_rate_limit(
@@ -228,6 +280,8 @@ async def check_rate_limit(
 async def get_meta(response: Response):
     app_cfg = settings.app
     rl_cfg = settings.rate_limit
+    auth_cfg = settings.auth
+    flags = await get_effective_runtime_flags()
     response.headers["Cache-Control"] = f"public, max-age={app_cfg.meta_cache_ttl_seconds}"
     agents = [
         AgentMetaOut(
@@ -260,10 +314,23 @@ async def get_meta(response: Response):
             pagination_default_limit=rl_cfg.pagination_default_limit,
             pagination_max_limit=rl_cfg.pagination_max_limit,
             pending_action_ttl_minutes=settings.pending_action_ttl_minutes,
+            max_concurrent_streams_per_user=rl_cfg.max_concurrent_streams_per_user,
+            daily_app_llm_calls_limit=rl_cfg.daily_app_llm_calls_limit,
+            daily_user_llm_calls_limit=rl_cfg.daily_user_llm_calls_limit,
+            daily_app_tokens_limit=rl_cfg.daily_app_tokens_limit,
+            daily_user_tokens_limit=rl_cfg.daily_user_tokens_limit,
+            daily_app_searches_limit=rl_cfg.daily_app_searches_limit,
+            daily_user_searches_limit=rl_cfg.daily_user_searches_limit,
+            daily_app_embeddings_limit=rl_cfg.daily_app_embeddings_limit,
+            daily_user_embeddings_limit=rl_cfg.daily_user_embeddings_limit,
         ),
         features=FeaturesMetaOut(
-            demo_mode=settings.demo_mode,
-            guest_demo_enabled=bool(settings.demo_mode and settings.allow_public_demo),
+            demo_mode=flags["demo_mode"],
+            guest_demo_enabled=bool(flags["demo_mode"] and flags["allow_public_demo"]),
+            live_tools_enabled=flags["live_tools_enabled"],
+            maintenance_read_only=flags["maintenance_read_only"],
+            captcha_enabled=auth_cfg.captcha_enabled,
+            turnstile_site_key=auth_cfg.turnstile_site_key if auth_cfg.captcha_enabled else "",
         ),
         links=LinksMetaOut(
             github_url=app_cfg.github_url,
@@ -316,12 +383,19 @@ async def health():
 
 @app.post("/auth/demo", response_model=DemoAuthResponse)
 async def auth_demo(http_request: Request):
-    if not settings.demo_mode or not settings.allow_public_demo:
+    flags = await get_effective_runtime_flags()
+    if not flags["demo_mode"] or not flags["allow_public_demo"]:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Public demo access is disabled.",
         )
     client_ip = extract_client_ip(http_request)
+    if settings.auth.captcha_enabled:
+        ok_cap, cap_err = await verify_turnstile_token(
+            http_request.headers.get("X-Turnstile-Token"), remote_ip=client_ip
+        )
+        if not ok_cap:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=cap_err)
     guest_bucket = f"guest_create_ip:{client_ip}"
     count = await get_rate_limit_count(guest_bucket)
     cap = settings.rate_limit.guest_demo_max_per_hour
@@ -333,6 +407,16 @@ async def auth_demo(http_request: Request):
     await increment_rate_limit(guest_bucket)
     token, user_id = issue_demo_token()
     return DemoAuthResponse(token=token, user_id=user_id)
+
+
+@app.post("/auth/captcha/verify")
+async def auth_captcha_verify(body: dict, http_request: Request):
+    ok_cap, cap_err = await verify_turnstile_token(
+        str(body.get("token") or ""), remote_ip=extract_client_ip(http_request)
+    )
+    if not ok_cap:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=cap_err)
+    return {"verified": True}
 
 
 @app.get("/auth/me", response_model=AuthMeResponse)
@@ -370,7 +454,7 @@ def _schedule_semantic_memory(
 
 
 async def _persist_chat_results(
-    db, user_id: str, session_id: str, clean_input: str, state: dict
+    db, user_id: str, session_id: str, clean_input: str, state: dict, client_ip: str = ""
 ) -> list[PendingActionOut]:
     primary_agent = state.get("current_agent", "research")
     step1_input = state.get("step1_input") or clean_input
@@ -391,6 +475,7 @@ async def _persist_chat_results(
     await upsert_chat_session(db, user_id, session_id, title_candidate=clean_input)
 
     req_id = get_request_id()
+    safe_ip = anonymize_client_ip(client_ip)
     for t in state.get("telemetry", []):
         model_id = t.get("model") or settings.groq_model
         in_tok = int(t.get("input_tokens", 0))
@@ -429,6 +514,8 @@ async def _persist_chat_results(
             action=act.get("action", "respond"),
             detail=act.get("detail", ""),
             status=act.get("status", "success"),
+            request_id=req_id,
+            client_ip=safe_ip,
         )
 
     for err in state.get("errors", []):
@@ -454,93 +541,149 @@ async def _persist_chat_results(
             action_type=p["action_type"],
             payload_json=json.dumps(p["payload"]),
             preview=p["preview"],
+            request_id=req_id,
+            client_ip=safe_ip,
         )
         pending_out.append(_to_pending_out(row))
     return pending_out
 
 
+async def _record_chat_spending(user_id: str, clean: str, final_reply: str, state: dict) -> None:
+    telemetry = state.get("telemetry", [])
+    llm_calls = max(1, len(telemetry))
+    tokens = sum(int(t.get("total_tokens", 0)) for t in telemetry)
+    if tokens <= 0:
+        divisor = settings.llm.approx_chars_per_token
+        tokens = max(1, (len(clean) + len(final_reply)) // divisor)
+    searches = sum(1 for a in state.get("actions", []) if a.get("action") == "web_search")
+    embeddings = 1 + (1 if state.get("current_agent") and not state.get("error") else 0) + (
+        1 if state.get("step2_agent") and state.get("step2_reply") else 0
+    )
+    await record_spending(
+        user_id,
+        llm_calls=llm_calls,
+        tokens=tokens,
+        searches=searches,
+        embeddings=embeddings,
+    )
+
+
 @app.post("/chat", response_model=ChatResponse)
 async def chat(
     request: ChatRequest,
+    http_request: Request,
+    response: Response,
     user: AuthenticatedUser = Depends(get_current_user),
     rate_buckets: tuple[str, str] = Depends(check_rate_limit),
     db=Depends(get_db),
 ):
-    start = time.perf_counter()
-    is_valid, clean, guard_msg = validate_user_input(request.message)
-    if not is_valid:
-        raise HTTPException(status_code=400, detail=guard_msg)
+    flags = await get_effective_runtime_flags()
+    _enforce_maintenance_writable(flags)
 
-    user_bucket, ip_bucket = rate_buckets
-    await asyncio.gather(increment_rate_limit(user_bucket), increment_rate_limit(ip_bucket))
+    idem_key = _parse_idempotency_key(http_request)
+    idem_rec_id: int | None = None
+    if idem_key:
+        req_hash = hash_request_payload("/chat", request.model_dump())
+        idem_status, idem_row = await acquire_idempotency_key(user.user_id, "/chat", idem_key, req_hash)
+        if idem_status == "conflict":
+            raise HTTPException(status_code=409, detail="Idempotency-Key reused with different request payload.")
+        if idem_status == "in_progress":
+            raise HTTPException(status_code=409, detail="Request with this Idempotency-Key is currently in progress.")
+        if idem_status == "replay" and idem_row is not None:
+            response.headers["Idempotency-Replayed"] = "true"
+            return ChatResponse(**json.loads(idem_row.response_json))
+        idem_rec_id = idem_row.id if idem_row else None
 
-    graph_kwargs: dict = {
-        "session_id": request.session_id,
-        "agent_mode": request.agent_mode,
-        "user_id": user.user_id,
-    }
-    if request.timezone is not None:
-        graph_kwargs["timezone"] = request.timezone
+    try:
+        start = time.perf_counter()
+        is_valid, clean, guard_msg = validate_user_input(request.message)
+        if not is_valid:
+            raise HTTPException(status_code=400, detail=guard_msg)
 
-    with trace_request("api.chat", user.user_id, request.session_id, clean):
-        try:
-            state = await run_graph(
-                clean,
-                **graph_kwargs,
-            )
-        except GraphExecutionError as e:
-            logger.error(f"Graph execution failed for user={user.user_id}: {e}")
-            async with AsyncSessionLocal() as err_db:
-                for err in e.errors or [{"agent": "orchestrator", "provider": "langgraph", "error": str(e), "fallback": "", "resolved": False}]:
-                    await save_error_log(
-                        err_db,
-                        user.user_id,
-                        err.get("agent", "orchestrator"),
-                        err.get("provider", "langgraph"),
-                        redact_pii(err.get("error", str(e))),
-                        fallback=err.get("fallback", ""),
-                        resolved=err.get("resolved", False),
-                    )
-                await err_db.commit()
-            raise HTTPException(status_code=500, detail="Internal error while processing your request.")
-        except Exception as e:
-            logger.error(f"Graph error for user={user.user_id}: {e}")
-            async with AsyncSessionLocal() as err_db:
-                await save_error_log(
-                    err_db, user.user_id, "orchestrator", "langgraph", redact_pii(str(e)), fallback="", resolved=False
+        await check_spending_caps(user.user_id, metrics=("llm_calls", "tokens", "searches", "embeddings"))
+
+        user_bucket, ip_bucket = rate_buckets
+        await asyncio.gather(increment_rate_limit(user_bucket), increment_rate_limit(ip_bucket))
+
+        graph_kwargs: dict = {
+            "session_id": request.session_id,
+            "agent_mode": request.agent_mode,
+            "user_id": user.user_id,
+        }
+        if request.timezone is not None:
+            graph_kwargs["timezone"] = request.timezone
+
+        with trace_request("api.chat", user.user_id, request.session_id, clean):
+            try:
+                state = await run_graph(
+                    clean,
+                    **graph_kwargs,
                 )
-                await err_db.commit()
-            raise HTTPException(status_code=500, detail="Internal error while processing your request.")
+            except GraphExecutionError as e:
+                logger.error(f"Graph execution failed for user={user.user_id}: {e}")
+                async with AsyncSessionLocal() as err_db:
+                    for err in e.errors or [{"agent": "orchestrator", "provider": "langgraph", "error": str(e), "fallback": "", "resolved": False}]:
+                        await save_error_log(
+                            err_db,
+                            user.user_id,
+                            err.get("agent", "orchestrator"),
+                            err.get("provider", "langgraph"),
+                            redact_pii(err.get("error", str(e))),
+                            fallback=err.get("fallback", ""),
+                            resolved=err.get("resolved", False),
+                        )
+                    await err_db.commit()
+                raise HTTPException(status_code=500, detail="Internal error while processing your request.")
+            except Exception as e:
+                logger.error(f"Graph error for user={user.user_id}: {e}")
+                async with AsyncSessionLocal() as err_db:
+                    await save_error_log(
+                        err_db, user.user_id, "orchestrator", "langgraph", redact_pii(str(e)), fallback="", resolved=False
+                    )
+                    await err_db.commit()
+                raise HTTPException(status_code=500, detail="Internal error while processing your request.")
 
-    primary_agent = state.get("current_agent", "research")
-    step1_reply = state.get("step1_reply")
-    step2_agent = state.get("step2_agent")
-    step2_reply = state.get("step2_reply")
-    final_reply = state.get("agent_output", "No response.")
+        primary_agent = state.get("current_agent", "research")
+        step1_reply = state.get("step1_reply")
+        step2_agent = state.get("step2_agent")
+        step2_reply = state.get("step2_reply")
+        final_reply = state.get("agent_output", "No response.")
 
-    pending_out = await _persist_chat_results(db, user.user_id, request.session_id, clean, state)
-
-    if primary_agent and not state.get("error"):
-        _schedule_semantic_memory(
-            user.user_id, request.session_id, primary_agent, clean, step1_reply or final_reply
+        pending_out = await _persist_chat_results(
+            db, user.user_id, request.session_id, clean, state, client_ip=extract_client_ip(http_request)
         )
-    if step2_agent and step2_reply and state.get("next_agent"):
-        _schedule_semantic_memory(
-            user.user_id, request.session_id, state["next_agent"], clean, step2_reply
-        )
+        await db.commit()
+        await _record_chat_spending(user.user_id, clean, final_reply, state)
 
-    return ChatResponse(
-        reply=final_reply,
-        agent_name=state.get("step1_agent") or primary_agent or "orchestrator",
-        provider=state.get("provider", "groq"),
-        latency_ms=int((time.perf_counter() - start) * 1000),
-        collaborated=bool(step2_agent),
-        step1_agent=state.get("step1_agent"),
-        step1_reply=step1_reply,
-        step2_agent=step2_agent,
-        step2_reply=step2_reply,
-        pending_actions=pending_out,
-    )
+        if primary_agent and not state.get("error"):
+            _schedule_semantic_memory(
+                user.user_id, request.session_id, primary_agent, clean, step1_reply or final_reply
+            )
+        if step2_agent and step2_reply and state.get("next_agent"):
+            _schedule_semantic_memory(
+                user.user_id, request.session_id, state["next_agent"], clean, step2_reply
+            )
+
+        resp_model = ChatResponse(
+            reply=final_reply,
+            agent_name=state.get("step1_agent") or primary_agent or "orchestrator",
+            provider=state.get("provider", "groq"),
+            latency_ms=int((time.perf_counter() - start) * 1000),
+            collaborated=bool(step2_agent),
+            step1_agent=state.get("step1_agent"),
+            step1_reply=step1_reply,
+            step2_agent=step2_agent,
+            step2_reply=step2_reply,
+            pending_actions=pending_out,
+        )
+        if idem_rec_id is not None:
+            await complete_idempotency_key(idem_rec_id, 200, resp_model.model_dump_json())
+        return resp_model
+    except Exception:
+        await db.rollback()
+        if idem_rec_id is not None:
+            await release_idempotency_key(idem_rec_id)
+        raise
 
 
 @app.post("/chat/stream")
@@ -550,16 +693,53 @@ async def chat_stream(
     user: AuthenticatedUser = Depends(get_current_user),
     rate_buckets: tuple[str, str] = Depends(check_rate_limit),
 ):
-    is_valid, clean, guard_msg = validate_user_input(request.message)
-    if not is_valid:
-        raise HTTPException(status_code=400, detail=guard_msg)
+    flags = await get_effective_runtime_flags()
+    _enforce_maintenance_writable(flags)
+
+    idem_key = _parse_idempotency_key(http_request)
+    idem_rec_id: int | None = None
+    if idem_key:
+        req_hash = hash_request_payload("/chat/stream", request.model_dump())
+        idem_status, idem_row = await acquire_idempotency_key(user.user_id, "/chat/stream", idem_key, req_hash)
+        if idem_status == "conflict":
+            raise HTTPException(status_code=409, detail="Idempotency-Key reused with different request payload.")
+        if idem_status == "in_progress":
+            raise HTTPException(status_code=409, detail="Stream request with this Idempotency-Key is currently in progress.")
+        if idem_status == "replay" and idem_row is not None:
+            cached_frames = json.loads(idem_row.response_json)
+
+            async def _replay_sse():
+                for frame in cached_frames:
+                    yield frame
+
+            return StreamingResponse(
+                _replay_sse(),
+                media_type="text/event-stream",
+                headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no", "Idempotency-Replayed": "true"},
+            )
+        idem_rec_id = idem_row.id if idem_row else None
+
+    try:
+        is_valid, clean, guard_msg = validate_user_input(request.message)
+        if not is_valid:
+            raise HTTPException(status_code=400, detail=guard_msg)
+
+        await check_spending_caps(user.user_id, metrics=("llm_calls", "tokens", "searches", "embeddings"))
+        stream_bucket = await acquire_stream_slot(user.user_id)
+    except Exception:
+        if idem_rec_id is not None:
+            await release_idempotency_key(idem_rec_id)
+        raise
 
     user_bucket, ip_bucket = rate_buckets
     await asyncio.gather(increment_rate_limit(user_bucket), increment_rate_limit(ip_bucket))
+    client_ip = extract_client_ip(http_request)
 
     async def event_generator():
         final_state = None
         done_event = None
+        recorded_frames: list[str] = []
+        stream_completed = False
         stream_kwargs: dict = {
             "session_id": request.session_id,
             "agent_mode": request.agent_mode,
@@ -568,71 +748,93 @@ async def chat_stream(
         if request.timezone is not None:
             stream_kwargs["timezone"] = request.timezone
 
-        with trace_request("api.chat_stream", user.user_id, request.session_id, clean):
-            try:
-                async for event in stream_graph(
-                    clean,
-                    **stream_kwargs,
-                ):
-                    if await http_request.is_disconnected():
-                        logger.info(f"Client disconnected during SSE stream (user={user.user_id})")
-                        return
-                    if event.get("type") == "error":
-                        async with AsyncSessionLocal() as err_db:
-                            for err in event.get("errors") or [
-                                {"agent": "orchestrator", "provider": "langgraph", "error": event.get("detail", ""), "fallback": "", "resolved": False}
-                            ]:
-                                await save_error_log(
-                                    err_db,
-                                    user.user_id,
-                                    err.get("agent", "orchestrator"),
-                                    err.get("provider", "langgraph"),
-                                    redact_pii(err.get("error", "")),
-                                    fallback=err.get("fallback", ""),
-                                    resolved=err.get("resolved", False),
-                                )
-                            await err_db.commit()
-                        yield f"data: {json.dumps({'type': 'error', 'detail': event.get('detail', 'Request processing failed.')})}\n\n"
-                        return
-                    if event.get("type") == "done":
-                        final_state = event.pop("state", None)
-                        done_event = event
-                        break
-                    yield f"data: {json.dumps(event)}\n\n"
-            except asyncio.CancelledError:
-                logger.info(f"SSE stream cancelled (user={user.user_id})")
-                return
-            except Exception as e:
-                logger.error(f"Stream graph error for user={user.user_id}: {e}")
-                yield f"data: {json.dumps({'type': 'error', 'detail': 'Internal error while streaming response.'})}\n\n"
-                return
+        try:
+            with trace_request("api.chat_stream", user.user_id, request.session_id, clean):
+                try:
+                    async for event in stream_graph(
+                        clean,
+                        **stream_kwargs,
+                    ):
+                        if await http_request.is_disconnected():
+                            logger.info(f"Client disconnected during SSE stream (user={user.user_id})")
+                            return
+                        if event.get("type") == "error":
+                            async with AsyncSessionLocal() as err_db:
+                                for err in event.get("errors") or [
+                                    {"agent": "orchestrator", "provider": "langgraph", "error": event.get("detail", ""), "fallback": "", "resolved": False}
+                                ]:
+                                    await save_error_log(
+                                        err_db,
+                                        user.user_id,
+                                        err.get("agent", "orchestrator"),
+                                        err.get("provider", "langgraph"),
+                                        redact_pii(err.get("error", "")),
+                                        fallback=err.get("fallback", ""),
+                                        resolved=err.get("resolved", False),
+                                    )
+                                await err_db.commit()
+                            yield f"data: {json.dumps({'type': 'error', 'detail': event.get('detail', 'Request processing failed.')})}\n\n"
+                            return
+                        if event.get("type") == "done":
+                            final_state = event.pop("state", None)
+                            done_event = event
+                            break
+                        frame = f"data: {json.dumps(event)}\n\n"
+                        if idem_rec_id is not None:
+                            recorded_frames.append(frame)
+                        yield frame
+                except asyncio.CancelledError:
+                    logger.info(f"SSE stream cancelled (user={user.user_id})")
+                    return
+                except Exception as e:
+                    logger.error(f"Stream graph error for user={user.user_id}: {e}")
+                    yield f"data: {json.dumps({'type': 'error', 'detail': 'Internal error while streaming response.'})}\n\n"
+                    return
 
-        pending_out: list[PendingActionOut] = []
-        if final_state:
-            try:
-                async with AsyncSessionLocal() as stream_db:
-                    pending_out = await _persist_chat_results(
-                        stream_db, user.user_id, request.session_id, clean, final_state
-                    )
-                    await stream_db.commit()
-            except Exception as e:
-                logger.warning(f"Stream DB persistence failed: {e}")
+            pending_out: list[PendingActionOut] = []
+            if final_state:
+                try:
+                    async with AsyncSessionLocal() as stream_db:
+                        pending_out = await _persist_chat_results(
+                            stream_db, user.user_id, request.session_id, clean, final_state, client_ip=client_ip
+                        )
+                        await stream_db.commit()
+                except Exception as e:
+                    logger.warning(f"Stream DB persistence failed: {e}")
 
-            for p in pending_out:
-                yield f"data: {json.dumps({'type': 'pending_action', 'pending_action': p.model_dump()})}\n\n"
-
-            primary_agent = final_state.get("current_agent", "research")
-            if primary_agent and not final_state.get("error"):
-                step1_reply = final_state.get("step1_reply") or final_state.get("agent_output", "")
-                _schedule_semantic_memory(user.user_id, request.session_id, primary_agent, clean, step1_reply)
-            if final_state.get("step2_agent") and final_state.get("step2_reply") and final_state.get("next_agent"):
-                _schedule_semantic_memory(
-                    user.user_id, request.session_id, final_state["next_agent"], clean, final_state["step2_reply"]
+                await _record_chat_spending(
+                    user.user_id, clean, final_state.get("agent_output", ""), final_state
                 )
 
-        if done_event:
-            done_event["pending_actions"] = [p.model_dump() for p in pending_out]
-            yield f"data: {json.dumps(done_event)}\n\n"
+                for p in pending_out:
+                    frame = f"data: {json.dumps({'type': 'pending_action', 'pending_action': p.model_dump()})}\n\n"
+                    if idem_rec_id is not None:
+                        recorded_frames.append(frame)
+                    yield frame
+
+                primary_agent = final_state.get("current_agent", "research")
+                if primary_agent and not final_state.get("error"):
+                    step1_reply = final_state.get("step1_reply") or final_state.get("agent_output", "")
+                    _schedule_semantic_memory(user.user_id, request.session_id, primary_agent, clean, step1_reply)
+                if final_state.get("step2_agent") and final_state.get("step2_reply") and final_state.get("next_agent"):
+                    _schedule_semantic_memory(
+                        user.user_id, request.session_id, final_state["next_agent"], clean, final_state["step2_reply"]
+                    )
+
+            if done_event:
+                done_event["pending_actions"] = [p.model_dump() for p in pending_out]
+                frame = f"data: {json.dumps(done_event)}\n\n"
+                if idem_rec_id is not None:
+                    recorded_frames.append(frame)
+                yield frame
+                stream_completed = True
+        finally:
+            await release_stream_slot(stream_bucket)
+            if idem_rec_id is not None:
+                if stream_completed:
+                    await complete_idempotency_key(idem_rec_id, 200, json.dumps(recorded_frames))
+                else:
+                    await release_idempotency_key(idem_rec_id)
 
     return StreamingResponse(
         event_generator(),
@@ -657,82 +859,148 @@ async def get_approvals(
 @app.post("/approvals/{action_id}/approve", response_model=PendingActionOut)
 async def approve_action(
     action_id: str,
+    http_request: Request,
+    response: Response,
     user: AuthenticatedUser = Depends(get_current_user),
     db=Depends(get_db),
 ):
     _validate_action_id(action_id)
-    row, err_code = await claim_pending_action_for_execution(db, action_id, user.user_id)
-    if err_code == "not_found":
-        raise HTTPException(status_code=404, detail="Pending action not found.")
-    if err_code == "expired":
-        raise HTTPException(status_code=410, detail="Pending action has expired.")
-    if err_code == "conflict" or row is None:
-        raise HTTPException(status_code=409, detail="Pending action has already been resolved.")
+    flags = await get_effective_runtime_flags()
+    _enforce_maintenance_writable(flags)
 
-    payload = json.loads(row.payload_json)
-    is_simulated = settings.demo_mode or user.is_demo
-
-    if not is_simulated and not can_use_real_google_tools(user):
-        await finalize_pending_action(db, row.id, user.user_id, "failed", "Owner authorization required.")
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Only the configured owner may execute real Gmail or Calendar actions.",
+    idem_key = _parse_idempotency_key(http_request)
+    idem_record_id: int | None = None
+    if idem_key is not None:
+        req_hash = hash_request_payload(f"POST:/approvals/{action_id}/approve", {"action_id": action_id})
+        idem_state, cached_rec = await acquire_idempotency_key(
+            user.user_id,
+            f"POST:/approvals/{action_id}/approve",
+            idem_key,
+            req_hash,
         )
+        if idem_state == "replay" and cached_rec is not None:
+            response.headers["Idempotency-Replayed"] = "true"
+            return PendingActionOut(**json.loads(cached_rec.response_json or "{}"))
+        if idem_state == "conflict":
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Idempotency-Key was already used for a different approval request.",
+            )
+        if idem_state == "in_progress":
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="A matching approval request is already in progress.",
+            )
+        if cached_rec is not None:
+            idem_record_id = cached_rec.id
+
+    req_id = get_request_id()
+    anon_ip = anonymize_client_ip(extract_client_ip(http_request))
 
     try:
-        if row.action_type == "send_email":
-            validated = EmailSendAction(**payload)
-            if is_simulated:
-                result_text = f"[DEMO] Approved simulated email to {validated.to} (Subject: '{validated.subject}')."
-                action_name = "demo_send_email_approved"
-            else:
-                from tools.gmail_tool import send_email
+        row, err_code = await claim_pending_action_for_execution(db, action_id, user.user_id)
+        if err_code == "not_found":
+            raise HTTPException(status_code=404, detail="Pending action not found.")
+        if err_code == "expired":
+            raise HTTPException(status_code=410, detail="Pending action has expired.")
+        if err_code == "conflict" or row is None:
+            raise HTTPException(status_code=409, detail="Pending action has already been resolved.")
 
-                result_text = await asyncio.to_thread(send_email, str(validated.to), validated.subject, validated.body)
-                action_name = "send_email_executed"
-        elif row.action_type == "create_event":
-            validated = CalendarCreateAction(**payload)
-            if is_simulated:
-                result_text = f"[DEMO] Approved simulated event '{validated.title}' on {validated.date} at {validated.time}."
-                action_name = "demo_create_event_approved"
-            else:
-                from tools.calendar_tool import create_event
+        payload = json.loads(row.payload_json)
+        is_simulated = flags["demo_mode"] or user.is_demo or (not flags["live_tools_enabled"])
 
-                result_text = await asyncio.to_thread(
-                    create_event,
-                    validated.title,
-                    validated.date,
-                    validated.time,
-                    validated.duration_hours,
-                    validated.description,
-                )
-                action_name = "create_event_executed"
-        else:
-            await finalize_pending_action(db, row.id, user.user_id, "failed", "Unsupported action type.")
-            raise HTTPException(status_code=400, detail="Unsupported action type.")
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"Approved action {row.id} failed for user={user.user_id}: {e}")
-        await finalize_pending_action(db, row.id, user.user_id, "failed", "Execution failed.")
-        async with AsyncSessionLocal() as log_db:
-            await save_action_log(
-                log_db, user.user_id, row.session_id, row.agent, f"{row.action_type}_failed", str(e), status="error"
+        if not is_simulated and not can_use_real_google_tools_effective(
+            user,
+            live_tools_override=flags["live_tools_enabled"],
+            demo_mode_override=flags["demo_mode"],
+        ):
+            await finalize_pending_action(db, row.id, user.user_id, "failed", "Owner authorization required.")
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Only the configured owner may execute real Gmail or Calendar actions.",
             )
-            await log_db.commit()
-        raise HTTPException(status_code=502, detail="External tool execution failed.")
 
-    await finalize_pending_action(db, row.id, user.user_id, "executed", result_text)
-    async with AsyncSessionLocal() as log_db:
-        await save_action_log(log_db, user.user_id, row.session_id, row.agent, action_name, "Approved and executed")
-        await log_db.commit()
+        try:
+            if row.action_type == "send_email":
+                validated = EmailSendAction(**payload)
+                if is_simulated:
+                    result_text = f"[DEMO] Approved simulated email to {validated.to} (Subject: '{validated.subject}')."
+                    action_name = "demo_send_email_approved"
+                else:
+                    allowed, domain_reason = validate_live_email_recipient(str(validated.to))
+                    if not allowed:
+                        await finalize_pending_action(db, row.id, user.user_id, "failed", domain_reason)
+                        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=domain_reason)
+                    from tools.gmail_tool import send_email
 
-    refreshed = (
-        await db.execute(
-            select(PendingAction).where(PendingAction.id == row.id, PendingAction.user_id == user.user_id)
+                    result_text = await asyncio.to_thread(send_email, str(validated.to), validated.subject, validated.body)
+                    action_name = "send_email_executed"
+            elif row.action_type == "create_event":
+                validated = CalendarCreateAction(**payload)
+                if is_simulated:
+                    result_text = f"[DEMO] Approved simulated event '{validated.title}' on {validated.date} at {validated.time}."
+                    action_name = "demo_create_event_approved"
+                else:
+                    from tools.calendar_tool import create_event
+
+                    result_text = await asyncio.to_thread(
+                        create_event,
+                        validated.title,
+                        validated.date,
+                        validated.time,
+                        validated.duration_hours,
+                        validated.description,
+                    )
+                    action_name = "create_event_executed"
+            else:
+                await finalize_pending_action(db, row.id, user.user_id, "failed", "Unsupported action type.")
+                raise HTTPException(status_code=400, detail="Unsupported action type.")
+        except HTTPException:
+            raise
+        except Exception as e:
+            logger.error(f"Approved action {row.id} failed for user={user.user_id}: {e}")
+            await finalize_pending_action(db, row.id, user.user_id, "failed", "Execution failed.")
+            await save_action_log(
+                db,
+                user.user_id,
+                row.session_id,
+                row.agent,
+                f"{row.action_type}_failed",
+                str(e),
+                status="error",
+                request_id=req_id,
+                client_ip=anon_ip,
+            )
+            await db.commit()
+            raise HTTPException(status_code=502, detail="External tool execution failed.")
+
+        await finalize_pending_action(db, row.id, user.user_id, "executed", result_text)
+        await save_action_log(
+            db,
+            user.user_id,
+            row.session_id,
+            row.agent,
+            action_name,
+            "Approved and executed",
+            request_id=req_id,
+            client_ip=anon_ip,
         )
-    ).scalar_one()
-    return _to_pending_out(refreshed)
+
+        refreshed = (
+            await db.execute(
+                select(PendingAction).where(PendingAction.id == row.id, PendingAction.user_id == user.user_id)
+            )
+        ).scalar_one()
+        out = _to_pending_out(refreshed)
+        await db.commit()
+        if idem_record_id is not None:
+            await complete_idempotency_key(idem_record_id, 200, out.model_dump_json())
+        return out
+    except BaseException:
+        await db.rollback()
+        if idem_record_id is not None:
+            await release_idempotency_key(idem_record_id)
+        raise
 
 
 @app.post("/approvals/{action_id}/cancel", response_model=PendingActionOut)
@@ -742,6 +1010,7 @@ async def cancel_action(
     db=Depends(get_db),
 ):
     _validate_action_id(action_id)
+    _enforce_maintenance_writable(await get_effective_runtime_flags())
     row, err_code = await cancel_pending_action(db, action_id, user.user_id)
     if err_code == "not_found":
         raise HTTPException(status_code=404, detail="Pending action not found.")
@@ -766,10 +1035,17 @@ async def get_action_logs(
             "action": r.action,
             "detail": r.detail,
             "status": r.status,
+            "request_id": r.request_id,
+            "client_ip": r.client_ip,
             "timestamp": r.created_at.isoformat() if r.created_at else "",
         }
         for r in rows
     ]
+
+
+@app.get("/usage/caps")
+async def get_usage_caps(user: AuthenticatedUser = Depends(get_current_user)):
+    return await get_spending_status(user.user_id)
 
 
 @app.get("/logs/errors")
@@ -819,6 +1095,7 @@ async def patch_session_title(
     user: AuthenticatedUser = Depends(get_current_user),
     db=Depends(get_db),
 ):
+    _enforce_maintenance_writable(await get_effective_runtime_flags())
     updated = await rename_chat_session(db, user.user_id, session_id, body.title)
     if updated is None:
         raise HTTPException(status_code=404, detail="Session not found.")
@@ -868,6 +1145,7 @@ async def clear_memory(
     user: AuthenticatedUser = Depends(get_current_user),
     db=Depends(get_db),
 ):
+    _enforce_maintenance_writable(await get_effective_runtime_flags())
     deleted: dict[str, int | bool] = {}
     errors: dict[str, str] = {}
 
@@ -930,6 +1208,7 @@ async def delete_account(
     user: AuthenticatedUser = Depends(get_current_user),
     db=Depends(get_db),
 ):
+    _enforce_maintenance_writable(await get_effective_runtime_flags())
     deleted: dict[str, int | bool] = {}
     errors: dict[str, str] = {}
 

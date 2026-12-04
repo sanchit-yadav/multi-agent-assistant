@@ -229,6 +229,8 @@ class PendingActionOut(BaseModel):
     preview:     str
     status:      str
     result_text: str = ""
+    request_id:  str = "-"
+    client_ip:   str = ""
     created_at:  str = ""
     expires_at:  str = ""
 
@@ -280,18 +282,31 @@ class ModelsMetaOut(BaseModel):
 
 
 class LimitsMetaOut(BaseModel):
-    max_message_length:        int
-    ui_max_messages:           int
-    rate_limit_max_per_hour:   int
-    rate_limit_window_seconds: int
-    pagination_default_limit:  int
-    pagination_max_limit:      int
-    pending_action_ttl_minutes: int
+    max_message_length:              int
+    ui_max_messages:                 int
+    rate_limit_max_per_hour:         int
+    rate_limit_window_seconds:       int
+    pagination_default_limit:        int
+    pagination_max_limit:            int
+    pending_action_ttl_minutes:      int
+    max_concurrent_streams_per_user: int = 2
+    daily_app_llm_calls_limit:       int = 5000
+    daily_user_llm_calls_limit:      int = 200
+    daily_app_tokens_limit:          int = 5000000
+    daily_user_tokens_limit:         int = 200000
+    daily_app_searches_limit:        int = 2000
+    daily_user_searches_limit:       int = 100
+    daily_app_embeddings_limit:      int = 5000
+    daily_user_embeddings_limit:     int = 200
 
 
 class FeaturesMetaOut(BaseModel):
-    demo_mode:          bool
-    guest_demo_enabled: bool
+    demo_mode:             bool
+    guest_demo_enabled:    bool
+    live_tools_enabled:    bool = True
+    maintenance_read_only: bool = False
+    captcha_enabled:       bool = False
+    turnstile_site_key:    str = ""
 
 
 class LinksMetaOut(BaseModel):
