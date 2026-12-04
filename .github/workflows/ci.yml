@@ -151,3 +151,110 @@ jobs:
         run: |
           npm run build
           npm run check:secrets
+
+  security-audits-and-trivy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv and Python 3.13
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.13"
+
+      - name: Python dependency vulnerability audit (pip-audit)
+        run: uvx pip-audit
+
+      - name: Set up Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Frontend dependency audit (npm audit)
+        working-directory: frontend
+        run: |
+          npm ci
+          npm audit --omit=dev --audit-level=high
+
+      - name: Trivy filesystem vulnerability and secret scan
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          scan-type: "fs"
+          scan-ref: "."
+          scanners: "vuln,secret"
+          format: "table"
+          exit-code: "1"
+          ignore-unfixed: true
+          severity: "CRITICAL,HIGH"
+
+      - name: Build API and Web Docker images
+        run: |
+          docker build -t multi-agent-api:ci .
+          docker build -t multi-agent-web:ci ./frontend
+
+      - name: Trivy scan API Docker image
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          image-ref: "multi-agent-api:ci"
+          format: "table"
+          exit-code: "1"
+          ignore-unfixed: true
+          vuln-type: "os,library"
+          severity: "CRITICAL,HIGH"
+
+      - name: Trivy scan Web Docker image
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          image-ref: "multi-agent-web:ci"
+          format: "table"
+          exit-code: "1"
+          ignore-unfixed: true
+          vuln-type: "os,library"
+          severity: "CRITICAL,HIGH"
+
+  docker-compose-e2e:
+    runs-on: ubuntu-latest
+    needs: [lint-and-test, frontend-lint-build-and-test]
+    env:
+      APP_ENV: development
+      APP_SECRET_KEY: ci-compose-verification-secret-key-0001
+      POSTGRES_USER: agent
+      POSTGRES_PASSWORD: ci_compose_postgres_password
+      POSTGRES_DB: agentdb
+      GROQ_API_KEY: dummy-ci-key
+      GEMINI_API_KEY: dummy-ci-key
+      TAVILY_API_KEY: dummy-ci-key
+      DEMO_MODE: "true"
+      ALLOW_PUBLIC_DEMO: "true"
+      NEXT_PUBLIC_API_URL: http://127.0.0.1:8000
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv and Python 3.13
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install smoke-check dependencies
+        run: uv sync --frozen --no-install-project
+
+      - name: Validate Compose config and start full-stack containers
+        run: |
+          docker compose config -q
+          docker compose up --build -d postgres redis qdrant api web
+
+      - name: Verify live full-stack E2E smoke test
+        run: uv run python -m scripts.e2e_fullstack_smoke --api-url http://127.0.0.1:8000 --web-url http://127.0.0.1:3000 --wait-seconds 90
+
+      - name: Dump container logs on failure and clean up stack
+        if: always()
+        run: |
+          docker compose ps
+          if [ "${{ job.status }}" != "success" ]; then
+            docker compose logs --no-color --tail=100
+          fi
+          docker compose down -v
