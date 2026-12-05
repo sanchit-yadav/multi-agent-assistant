@@ -1,5 +1,5 @@
 FROM ghcr.io/astral-sh/uv:0.11.19 AS uv_bin
-FROM python:3.13.3-slim-bookworm
+FROM python:3.15.2-slim-bookworm
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
