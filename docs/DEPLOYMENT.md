@@ -38,7 +38,7 @@
 
 ### Step 4: Deploy FastAPI Backend on Render (`render.yaml`)
 1. In Render Dashboard, click **New -> Blueprint** (or **New Web Service -> Docker**) pointing at your repository (`Dockerfile`).
-2. `render.yaml` pre-configures `healthCheckPath: /health/ready` and `preDeployCommand: uv run alembic upgrade head`.
+2. `render.yaml` pre-configures `healthCheckPath: /health/ready` and runs `alembic upgrade head && uvicorn api.main:app --host 0.0.0.0 --port ${PORT:-8000}` via `dockerCommand` (compatible with Render’s Free plan, which disables `preDeployCommand`).
 3. Add all `sync: false` secrets in Render **Environment**:
    - `APP_SECRET_KEY` (generate 32+ hex bytes via `python -c "import secrets; print(secrets.token_hex(32))"`)
    - `GROQ_API_KEY`, `GEMINI_API_KEY`, `TAVILY_API_KEY`

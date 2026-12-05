@@ -125,7 +125,7 @@ def test_deployment_runbook_and_provider_files_present():
     deploy_doc = Path("docs/DEPLOYMENT.md").read_text(encoding="utf-8")
     for host in ("Vercel", "Render", "Supabase", "Upstash", "Qdrant Cloud"):
         assert host in deploy_doc
-    assert "preDeployCommand" in Path("render.yaml").read_text(encoding="utf-8")
+    assert "alembic upgrade head" in Path("render.yaml").read_text(encoding="utf-8")
     assert Path("frontend/vercel.json").exists()
 
     deploy_wf = Path(".github/workflows/deploy.yml").read_text(encoding="utf-8")
