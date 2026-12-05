@@ -125,7 +125,7 @@ def test_deployment_runbook_and_provider_files_present():
     deploy_doc = Path("docs/DEPLOYMENT.md").read_text(encoding="utf-8")
     for host in ("Vercel", "Render", "Supabase", "Upstash", "Qdrant Cloud"):
         assert host in deploy_doc
-    assert "alembic upgrade head" in Path("render.yaml").read_text(encoding="utf-8")
+    assert "scripts.start_server" in Path("render.yaml").read_text(encoding="utf-8")
     assert Path("frontend/vercel.json").exists()
 
     deploy_wf = Path(".github/workflows/deploy.yml").read_text(encoding="utf-8")
@@ -136,3 +136,22 @@ def test_deployment_runbook_and_provider_files_present():
     runbook = Path("docs/RUNBOOK.md").read_text(encoding="utf-8")
     for scenario in ("Quota Exhaustion", "Retired", "Redis Outage", "Qdrant Outage", "Abuse", "Leaked Secret"):
         assert scenario in runbook
+
+
+def test_start_server_runs_migrations_and_execs_uvicorn(monkeypatch):
+    from unittest.mock import patch
+
+    from scripts import start_server
+
+    monkeypatch.setenv("PORT", "10000")
+    with (
+        patch("scripts.start_server.subprocess.run") as mock_run,
+        patch("scripts.start_server.os.execvp") as mock_exec,
+    ):
+        start_server.main()
+
+    mock_run.assert_called_once_with([sys.executable, "-m", "alembic", "upgrade", "head"], check=True)
+    mock_exec.assert_called_once_with(
+        "uvicorn",
+        ["uvicorn", "api.main:app", "--host", "0.0.0.0", "--port", "10000"],
+    )
