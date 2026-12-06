@@ -1,5 +1,5 @@
 FROM ghcr.io/astral-sh/uv:0.11.19 AS uv_bin
-FROM python:3.13.18-slim-trixie AS builder
+FROM python:3.15.2-slim-trixie AS builder
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
@@ -13,7 +13,7 @@ WORKDIR /app
 COPY pyproject.toml uv.lock ./
 RUN uv sync --frozen --no-dev --no-install-project --no-cache
 
-FROM python:3.13.18-slim-trixie
+FROM python:3.15.2-slim-trixie
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
