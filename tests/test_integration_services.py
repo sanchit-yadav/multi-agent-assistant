@@ -1,3 +1,4 @@
+import asyncio
 import os
 import uuid
 
@@ -18,7 +19,7 @@ async def test_postgres_alembic_and_approval_roundtrip_integration():
 
     cfg = Config("alembic.ini")
     cfg.set_main_option("sqlalchemy.url", settings.database_url)
-    command.upgrade(cfg, "head")
+    await asyncio.to_thread(command.upgrade, cfg, "head")
 
     async with postgres.AsyncSessionLocal() as db:
         res = await db.execute(text("SELECT 1"))

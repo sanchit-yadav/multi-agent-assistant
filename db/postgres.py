@@ -21,6 +21,7 @@ from sqlalchemy import (
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.orm import DeclarativeBase
+from sqlalchemy.pool import NullPool
 from sqlalchemy.sql import func
 
 from core.config import settings
@@ -37,6 +38,8 @@ def _build_engine_kwargs(database_url: str | None = None) -> dict:
         kwargs["connect_args"] = {"timeout": settings.postgres.sqlite_connect_timeout}
         return kwargs
     if "asyncpg" in db_url:
+        if settings.app_env == "test":
+            kwargs["poolclass"] = NullPool
         ssl_mode = settings.postgres.ssl_mode.strip().lower()
         if ssl_mode == "disable":
             kwargs["connect_args"] = {"ssl": False}
