@@ -18,7 +18,10 @@ target_metadata = Base.metadata
 
 
 def _get_url() -> str:
-    return config.get_main_option("sqlalchemy.url") or settings.database_url
+    configured = (config.get_main_option("sqlalchemy.url") or "").strip()
+    if configured and configured != "sqlite+aiosqlite:///./agent.db":
+        return configured
+    return settings.database_url
 
 
 def run_migrations_offline() -> None:
