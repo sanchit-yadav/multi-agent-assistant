@@ -1581,7 +1581,7 @@ class Settings(BaseSettings):
     @property
     def cors(self) -> CorsSettings:
         return CorsSettings(
-            origins=[o.strip() for o in self.cors_origins.split(",") if o.strip()],
+            origins=[o.strip().rstrip("/") for o in self.cors_origins.split(",") if o.strip().rstrip("/")],
         )
 
     @property

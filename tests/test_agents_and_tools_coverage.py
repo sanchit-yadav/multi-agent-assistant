@@ -289,5 +289,19 @@ def test_qdrant_transient_retry_and_failure_handling():
             assert ok is False
             assert "delete err" in err
 
+        indexed_fields: list[str] = []
+
+        async def fake_get_collection(name):
+            return {"name": name}
+
+        async def fake_create_payload_index(**kwargs):
+            indexed_fields.append(kwargs["field_name"])
+
+        mock_client.get_collection = fake_get_collection
+        mock_client.create_payload_index = fake_create_payload_index
+        with patch.object(qdrant_client, "get_qdrant", return_value=mock_client):
+            await qdrant_client.ensure_collection()
+        assert indexed_fields == ["user_id", "agent", "session_id"]
+
     asyncio.run(_run())
     qdrant_client.reset_qdrant_clients()

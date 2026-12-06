@@ -83,7 +83,7 @@ async def check_qdrant_health() -> str:
 
 
 async def ensure_collection():
-    from qdrant_client.models import Distance, VectorParams
+    from qdrant_client.models import Distance, PayloadSchemaType, VectorParams
 
     client = await get_qdrant()
     try:
@@ -97,6 +97,19 @@ async def ensure_collection():
             timeout=settings.qdrant.op_timeout,
         )
         logger.info(f"Qdrant collection created: {settings.qdrant_collection}")
+
+    for field_name in ("user_id", "agent", "session_id"):
+        try:
+            await asyncio.wait_for(
+                client.create_payload_index(
+                    collection_name=settings.qdrant_collection,
+                    field_name=field_name,
+                    field_schema=PayloadSchemaType.KEYWORD,
+                ),
+                timeout=settings.qdrant.op_timeout,
+            )
+        except Exception as exc:
+            logger.debug(f"Qdrant payload index check for '{field_name}': {exc}")
 
 
 def _embed_text(text: str) -> list[float]:
