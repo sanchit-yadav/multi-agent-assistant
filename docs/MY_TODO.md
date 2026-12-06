@@ -1,50 +1,36 @@
 # Manual Steps Checklist (`MY_TODO.md`)
 
-Tasks you must complete directly because they require your accounts, secrets, payments, or manual recordings. Work through these in order as phases unlock.
+Owner-only actions requiring your credentials, accounts, API spend approval, or screen recordings. Completed infrastructure items are checked off cleanly.
 
 ---
 
-## Phase 1 (Now)
-- [ ] Verify your local `.env` includes strong non-default `APP_SECRET_KEY` (generate via `python -c "import secrets; print(secrets.token_hex(32))"`) alongside real `GROQ_API_KEY`, `GEMINI_API_KEY`, and `TAVILY_API_KEY`.
-- [ ] Run `uv run python -m core.doctor` locally and confirm all configured checks pass.
+## Completed Setup & Deployment (Phases 1–7)
+- [x] Configure local `.env` with strong `APP_SECRET_KEY`, `GROQ_API_KEY`, `GEMINI_API_KEY`, and `TAVILY_API_KEY`.
+- [x] Set up **Supabase** (PostgreSQL + Auth Email/Password + Site URL / Redirect URLs including `/auth/callback` and `/auth/reset`).
+- [x] Provision managed **Upstash Redis (TLS)** and **Qdrant Cloud** free cluster.
+- [x] Deploy **FastAPI Docker API** to **Render** (`https://multi-agent-assistant-api.onrender.com`) and **Next.js 16** app to **Vercel** (`https://multi-agent-assistant-omega.vercel.app`) and verify `/health/ready`, guest demo auth, SSE streaming, and account deletion.
 
-## Phase 2 (Approval Gate Before Live Routing Evals)
-- [ ] Approve spending minimal API tokens when ready to run the before/after live Groq routing benchmark.
+---
 
-## Phase 3 (Supabase Project Setup — Guide in `docs/SETUP_SUPABASE.md`)
-- [ ] Create a Supabase project (free tier) and copy `SUPABASE_URL`, `SUPABASE_ANON_KEY`, and JWKS URL.
-- [ ] Enable Email/Password auth + Email Confirmation and add local (`http://localhost:3000/auth/callback`) & production redirect URLs.
-- [ ] Configure custom SMTP before production launch (built-in Supabase email sender is strictly rate-limited).
-- [ ] Optionally enable Google sign-in provider in Supabase (for app login only; live Gmail/Calendar stays owner-only via `OWNER_USER_ID`).
-- [ ] Store Supabase Service-Role key **only** on backend secrets (for `DELETE /account` user removal) — never expose in `frontend/.env*`.
+## Remaining Manual Actions (Phase 8 & Maintenance)
 
-## Phase 4 (Optional CAPTCHA)
-- [ ] If enabling CAPTCHA for guest demo & sign-up, create a free Cloudflare Turnstile widget and add `TURNSTILE_SECRET_KEY` (backend) and `NEXT_PUBLIC_TURNSTILE_SITE_KEY` (frontend).
+### 1. Run Expanded 110-Query Live Eval Benchmark (Opt-In API Spend Approval)
+Run live LLM evaluations against your Groq/Gemini/Tavily keys only when you choose to spend API tokens:
+```bash
+RUN_LIVE_EVALS=1 uv run pytest tests/test_evals.py -v -s
+```
+*(Or trigger **Actions -> CI Suite -> Run workflow** with `run_live_evals=true` once repository API secrets are configured in GitHub.)*
 
-## Phase 6 (Local Docker Verification)
-- [ ] Start Docker Desktop locally (`npipe:////./pipe/dockerDesktopLinuxEngine` was unavailable during agent verification).
-- [ ] Ensure `.env` has `APP_SECRET_KEY`, `POSTGRES_PASSWORD`, `GROQ_API_KEY`, `GEMINI_API_KEY`, and `TAVILY_API_KEY` set (zero weak defaults are baked into Compose).
-- [ ] Run full-stack build and startup:
+### 2. Record Fresh Compressed Live Demo Clips (`< 2.5 MB` each)
+Legacy recordings in `Demo/` (`demo-streaming.gif` 29.2 MiB, `demo-collaborate.gif` 15.7 MiB, `demo-dashboard.gif` 11.0 MiB) predate the Next.js UI.
+- [ ] Follow [DEMO_SCRIPT.md](./DEMO_SCRIPT.md) to capture short clips of `https://multi-agent-assistant-omega.vercel.app`.
+- [ ] Compress each recording below `2.5 MB`:
   ```bash
-  docker compose up --build -d postgres redis qdrant api web
-  docker compose ps
+  uv run python -m scripts.compress_demo raw-clip.mp4 -o Demo/01-streaming.mp4 --format mp4 --max-mb 2.5
   ```
-- [ ] Confirm every service (`agent_api`, `agent_web`, `agent_postgres`, `agent_redis`, `agent_qdrant`) reports `(healthy)`, then run the automated E2E smoke test:
-  ```bash
-  uv run python -m scripts.e2e_fullstack_smoke --api-url http://127.0.0.1:8000 --web-url http://127.0.0.1:3000
-  ```
-- [ ] Tear down containers cleanly when finished testing: `docker compose down -v` (or keep running without `-v`).
+- [ ] Commit the new clips, remove the old `56 MiB` `.gif` files in the same commit, and link the new clips in [README.md](../README.md).
 
-## Phase 7 (Hosting & Deployment — Approval Gate)
-- [ ] Review [DEPLOYMENT.md](./DEPLOYMENT.md) and [RUNBOOK.md](./RUNBOOK.md).
-- [ ] Create free-tier accounts on **Supabase** (DB + Auth), **Upstash** (Redis TLS), **Qdrant Cloud** (Free cluster), **Render** (FastAPI Docker), and **Vercel** (Next.js `frontend/`).
-- [ ] Populate Render Environment secrets (`APP_SECRET_KEY`, `DATABASE_URL`, `POSTGRES_SSL_MODE=require`, `REDIS_URL`, `REDIS_SSL_CERT_REQS=required`, `QDRANT_URL`, `QDRANT_API_KEY`, `GROQ_API_KEY`, `GEMINI_API_KEY`, `TAVILY_API_KEY`, `SUPABASE_URL`, `SUPABASE_ANON_KEY`, `SUPABASE_SERVICE_ROLE_KEY`, `OWNER_USER_ID`, `CORS_ORIGINS`, optional `SENTRY_DSN`).
-- [ ] Populate Vercel Environment variables (`NEXT_PUBLIC_*` ONLY — never service-role or API secrets).
-- [ ] Add GitHub `production` Environment Protection + Secrets (`RENDER_DEPLOY_HOOK_URL`, `VERCEL_TOKEN`, `VERCEL_ORG_ID`, `VERCEL_PROJECT_ID`, `DATABASE_URL`, etc.) per [DEPLOYMENT.md](./DEPLOYMENT.md).
-- [ ] Explicitly approve and trigger **Actions -> Production Deploy (`workflow_dispatch`)** when ready to go live; verify end-to-end links afterward.
-
-## Phase 8 (Final Media & Cleanup)
-- [ ] Approve running the expanded 100+ query live eval benchmark with your API keys.
-- [ ] Record fresh compressed `< 2–3 MB` demo clips following the shot list and remove the legacy 56 MiB GIFs.
-- [ ] Rotate any old secret that ever existed in prior terminal logs or old Docker builds.
-- [ ] Approve deleting merged historical branches locally and on GitHub.
+### 3. Security Hygiene & Repo Cleanup
+- [ ] Confirm GitHub `production` Environment Protection & deployment secrets (`RENDER_DEPLOY_HOOK_URL`, `VERCEL_TOKEN`, `VERCEL_ORG_ID`, `VERCEL_PROJECT_ID`) if using automated `workflow_dispatch` deploys.
+- [ ] Rotate any old secret that ever appeared in historical local terminal logs or pre-hardening builds.
+- [ ] Prune merged local/remote feature branches (`git branch -d ...`) once `feat/phase8-evals-docs-resume` is reviewed and merged to `main`.

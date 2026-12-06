@@ -50,8 +50,8 @@ Open **Project Settings (gear icon) -> Data API / API Keys** in the left sidebar
    - Production: `https://your-app-domain.com` (replace before production launch)
 3. Under **Redirect URLs**, click **Add URL** and add:
    - `http://localhost:3000/auth/callback`
-   - `http://localhost:3000/reset-password`
-   - When deploying to production, also add `https://your-app-domain.com/auth/callback` and `https://your-app-domain.com/reset-password` (or preview wildcards if needed).
+   - `http://localhost:3000/auth/reset`
+   - When deploying to production, also add `https://your-app-domain.com/auth/callback` and `https://your-app-domain.com/auth/reset` (or preview wildcards if needed).
 4. Click **Save changes**.
 
 ---
