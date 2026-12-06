@@ -60,6 +60,11 @@ jobs:
         run: uv run ruff check .
 
       - name: Enforce Rule-0 zero-hardcoding check and config docs sync
+        env:
+          APP_ENV: test
+          GROQ_API_KEY: dummy-ci-key
+          GEMINI_API_KEY: dummy-ci-key
+          TAVILY_API_KEY: dummy-ci-key
         run: |
           uv run python -m scripts.check_hardcoding
           uv run python -m scripts.generate_config_docs --check
