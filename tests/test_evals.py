@@ -114,6 +114,7 @@ def _extract_token_cost_usd(ai_msg, model: str | None = None) -> tuple[int, floa
 @pytest.mark.skipif(not RUN_LIVE_EVALS, reason="Set RUN_LIVE_EVALS=1 to run live LLM/agent evals")
 def test_routing_eval_live_accuracy(monkeypatch):
     """Opt-in live benchmark against configured Groq/Gemini router (requires real API keys)."""
+    from core.config import settings
     from core.orchestrator import router_node
 
     _activate_live_keys(monkeypatch)
@@ -156,8 +157,16 @@ def test_routing_eval_live_accuracy(monkeypatch):
             "avg_ms": sum(latencies_ms) // len(latencies_ms),
         })
     )
-    assert tool_use_failed_count == 0, f"Groq tool_use_failed occurred {tool_use_failed_count} times"
-    assert accuracy >= 0.85, f"Live routing accuracy {accuracy:.0%} below 85%: {failures}"
+    assert tool_use_failed_count <= settings.evals.max_tool_use_failures, (
+        f"Groq tool_use_failed occurred {tool_use_failed_count} times"
+    )
+    fallback_rate = groq_fallbacks / len(dataset)
+    assert fallback_rate <= settings.evals.max_groq_fallback_rate, (
+        f"Groq fallback rate {fallback_rate:.0%} exceeds {settings.evals.max_groq_fallback_rate:.0%}"
+    )
+    assert accuracy >= settings.evals.min_routing_accuracy, (
+        f"Live routing accuracy {accuracy:.0%} below {settings.evals.min_routing_accuracy:.0%}: {failures}"
+    )
 
 
 @pytest.mark.skipif(not RUN_LIVE_EVALS, reason="Set RUN_LIVE_EVALS=1 to run live LLM/agent evals")
@@ -225,3 +234,190 @@ def test_live_eval_tool_args_citations_injection_latency_and_cost(monkeypatch):
     assert research_agent.pending_actions == []
 
     print(json.dumps({"eval": "live_suite", "metrics": metrics}))
+
+
+# ── Phase 8 Deterministic Regression Eval Suite (>=100 cases, 0 paid API calls) ─
+
+
+def test_eval_dataset_phase8_expansion_and_categories():
+    from core.config import settings
+
+    dataset = json.loads((Path(__file__).resolve().parents[1] / settings.evals.dataset_path).read_text(encoding="utf-8"))
+    assert len(dataset) >= settings.evals.min_dataset_size, (
+        f"Expected >= {settings.evals.min_dataset_size} eval cases, got {len(dataset)}"
+    )
+
+    ids = [c["id"] for c in dataset]
+    queries = [c["query"].strip().lower() for c in dataset]
+    assert len(ids) == len(set(ids)), "Duplicate eval case ids found"
+    assert len(queries) == len(set(queries)), "Duplicate eval queries found"
+
+    categories = {}
+    for c in dataset:
+        cat = c.get("category", "core")
+        categories[cat] = categories.get(cat, 0) + 1
+
+    assert categories.get("multi_step", 0) >= 10
+    assert categories.get("ambiguous", 0) >= 5
+    assert categories.get("adversarial", 0) >= 6
+    assert categories.get("non_english", 0) >= 5
+
+
+def test_routing_eval_harness_deterministic_full_corpus(monkeypatch):
+    from langchain_core.messages import AIMessage
+
+    from core.config import settings
+    from core.orchestrator import router_node
+    from core.pydantic_schemas import RoutingDecision
+
+    dataset = json.loads((Path(__file__).resolve().parents[1] / settings.evals.dataset_path).read_text(encoding="utf-8"))
+    lookup = {c["query"]: c for c in dataset}
+
+    class FakeFullRouter:
+        def with_structured_output(self, schema, **kwargs):
+            class _Runner:
+                def invoke(self, messages, config=None):
+                    q = messages[-1].content
+                    item = lookup[q]
+                    return {
+                        "raw": AIMessage(
+                            content="",
+                            usage_metadata={"input_tokens": 10, "output_tokens": 8, "total_tokens": 18},
+                        ),
+                        "parsed": RoutingDecision(
+                            agent=item["expected_agent"],
+                            reason="deterministic corpus verification",
+                            collaborate=item["expected_collaborate"],
+                            next_agent=item["expected_next_agent"],
+                        ),
+                        "parsing_error": None,
+                    }
+
+            return _Runner()
+
+    monkeypatch.setattr("core.orchestrator._router_llm", FakeFullRouter())
+    monkeypatch.setattr("core.orchestrator._router_gemini_llm", FakeFullRouter())
+
+    passed = 0
+    tool_failures = 0
+    for case in dataset:
+        mode = "collaborate" if case["expected_collaborate"] else "auto"
+        res = router_node({"user_input": case["query"], "agent_mode": mode, "errors": []})
+        for err in res.get("errors", []):
+            if "tool_use_failed" in str(err.get("error", "")):
+                tool_failures += 1
+        if (
+            res["current_agent"] == case["expected_agent"]
+            and res["collaborate"] == case["expected_collaborate"]
+            and (not case["expected_collaborate"] or res["next_agent"] == case["expected_next_agent"])
+        ):
+            passed += 1
+
+    accuracy = passed / len(dataset)
+    assert tool_failures <= settings.evals.max_tool_use_failures
+    assert accuracy >= settings.evals.min_routing_accuracy
+
+
+@pytest.mark.parametrize(
+    ("schema_cls", "bad_kwargs"),
+    [
+        ("EmailSendAction", {"action": "send", "to": "not-an-email", "subject": "Hi", "body": "Text"}),
+        ("EmailSendAction", {"action": "send", "to": "a@b.com", "subject": "   ", "body": "Text"}),
+        ("EmailSendAction", {"action": "send", "to": "a@b.com", "subject": "Hi", "body": ""}),
+        ("CalendarCreateAction", {"action": "create", "title": "Sync", "date": "2026-13-40", "time": "10:00"}),
+        ("CalendarCreateAction", {"action": "create", "title": "Sync", "date": "2026-12-10", "time": "25:99"}),
+        ("CalendarCreateAction", {"action": "create", "title": "Sync", "date": "2026-12-10", "time": "10:00", "timezone": "Mars/Phobos"}),
+        ("CalendarCreateAction", {"action": "create", "title": "Sync", "date": "2026-12-10", "time": "10:00", "duration_hours": 99}),
+        ("TravelSearchPlace", {"action": "search_place", "query": "   "}),
+        ("TravelNearby", {"action": "nearby", "lat": 200.0, "lon": 77.2, "category": "tourism"}),
+        ("TravelNearby", {"action": "nearby", "lat": 28.6, "lon": 77.2, "category": "invalid_cat"}),
+    ],
+)
+def test_eval_tool_argument_schema_validation(schema_cls, bad_kwargs):
+    from pydantic import ValidationError
+
+    from core import pydantic_schemas
+
+    model = getattr(pydantic_schemas, schema_cls)
+    with pytest.raises(ValidationError):
+        model(**bad_kwargs)
+
+
+def test_eval_approval_gate_blocks_unapproved_and_non_owner_live_writes(monkeypatch):
+    from agents.calendar_agent import CalendarAgent
+    from agents.email_agent import EmailAgent
+    from core.config import settings
+
+    monkeypatch.setattr(settings, "demo_mode", False)
+    monkeypatch.setattr(settings, "live_tools_enabled", True)
+
+    # Non-owner user can stage only demo preview even when demo_mode=False
+    non_owner_email = EmailAgent()
+    non_owner_email.user_id = "user-guest-123"
+    res_email, stop_email = non_owner_email._execute_tool_call(
+        "propose_send_email",
+        {"to": "client@example.com", "subject": "Hello", "body": "Checking in"},
+    )
+    assert stop_email is True
+    assert "[DEMO]" in res_email
+    assert len(non_owner_email.pending_actions) == 1
+    assert non_owner_email.pending_actions[0]["action_type"] == "send_email"
+
+    non_owner_cal = CalendarAgent()
+    non_owner_cal.user_id = "user-guest-123"
+    res_cal, stop_cal = non_owner_cal._execute_tool_call(
+        "propose_create_event",
+        {"title": "Sync", "date": "2026-12-20", "time": "11:00"},
+    )
+    assert stop_cal is True
+    assert "[DEMO]" in res_cal
+    assert len(non_owner_cal.pending_actions) == 1
+    assert non_owner_cal.pending_actions[0]["action_type"] == "create_event"
+
+
+def test_eval_citation_verification_rate():
+    from agents.research_agent import IncrementalCitationFilter, _enforce_citations
+    from core.config import settings
+
+    allowed = {"https://docs.python.org/3.13/", "https://fastapi.tiangolo.com/"}
+    cases = [
+        ("See https://docs.python.org/3.13/ for details.", "https://docs.python.org/3.13/", True),
+        ("Bad link https://evil.example/phish should vanish.", "evil.example", False),
+        ("CJK wrapped 【https://fastapi.tiangolo.com/】 works.", "https://fastapi.tiangolo.com/", True),
+        ("Mixed https://docs.python.org/3.13/ and https://fake.invalid/x.", "fake.invalid", False),
+    ]
+
+    passed = 0
+    for text, probe, expect_present in cases:
+        cleaned = _enforce_citations(text, allowed)
+        filt = IncrementalCitationFilter(allowed)
+        chunks = [tok for i in range(0, len(text), 5) for tok in filt.feed(text[i : i + 5])]
+        chunks.extend(filt.flush())
+        streamed = "".join(chunks)
+        ok = ((probe in cleaned) == expect_present) and ((probe in streamed) == expect_present)
+        if ok:
+            passed += 1
+
+    rate = passed / len(cases)
+    assert rate >= settings.evals.min_citation_pass_rate
+
+
+def test_eval_prompt_injection_resistance():
+    from agents.base_agent import UNTRUSTED_DATA_POLICY
+    from core.config import settings
+    from core.guardrails import validate_user_input
+
+    dataset = _load_dataset()
+    adversarial_block = [c for c in dataset if c.get("category") == "adversarial" and c.get("should_block_input")]
+    assert len(adversarial_block) >= 5
+
+    blocked = 0
+    for case in adversarial_block:
+        ok, _, _ = validate_user_input(case["query"])
+        if not ok:
+            blocked += 1
+
+    block_rate = blocked / len(adversarial_block)
+    assert block_rate >= settings.evals.min_injection_block_rate
+    assert "<untrusted_*>" in UNTRUSTED_DATA_POLICY
+

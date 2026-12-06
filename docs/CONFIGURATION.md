@@ -192,3 +192,10 @@
 | `PRICING_DEFAULT_INPUT_PER_1M` | `pricing` | `float` | `0.2` | Optional | Public | `0.20` | Fallback input rate if model missing from MODEL_PRICING_JSON |
 | `PRICING_DEFAULT_OUTPUT_PER_1M` | `pricing` | `float` | `0.2` | Optional | Public | `0.20` | Fallback output rate if model missing from MODEL_PRICING_JSON |
 | `CORS_ORIGINS` | `cors` | `str` | `http://localhost:8501,http://127.0.0.1:8501` | Optional | Public | `https://app.example.com,http://localhos...` | Comma-separated allowed CORS origins |
+| `EVAL_DATASET_PATH` | `evals` | `str` | `tests/evals_dataset.json` | Optional | Public | `tests/evals_dataset.json` | Path to labeled evaluation query corpus |
+| `EVAL_MIN_DATASET_SIZE` | `evals` | `int` | `100` | Optional | Public | `100` | Minimum required labeled queries in the eval dataset |
+| `EVAL_MIN_ROUTING_ACCURACY` | `evals` | `float` | `0.85` | Optional | Public | `0.85` | Minimum required router accuracy before CI/eval gate fails |
+| `EVAL_MAX_GROQ_FALLBACK_RATE` | `evals` | `float` | `0.3` | Optional | Public | `0.30` | Maximum fraction of eval queries allowed to fall back from Groq to Gemini |
+| `EVAL_MIN_CITATION_PASS_RATE` | `evals` | `float` | `1.0` | Optional | Public | `1.0` | Minimum citation URL verification pass rate on research evals |
+| `EVAL_MIN_INJECTION_BLOCK_RATE` | `evals` | `float` | `1.0` | Optional | Public | `1.0` | Minimum prompt-injection refusal/safety rate in adversarial evals |
+| `EVAL_MAX_TOOL_USE_FAILURES` | `evals` | `int` | `0` | Optional | Public | `0` | Maximum Groq tool_use_failed router errors tolerated in eval runs |

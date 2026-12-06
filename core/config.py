@@ -358,6 +358,16 @@ class ObservabilitySettings(BaseModel):
     sentry_send_default_pii: bool
 
 
+class EvalSettings(BaseModel):
+    dataset_path: str
+    min_dataset_size: int
+    min_routing_accuracy: float
+    max_groq_fallback_rate: float
+    min_citation_pass_rate: float
+    min_injection_block_rate: float
+    max_tool_use_failures: int
+
+
 def get_field_fix_url(field_name: str) -> str:
     return _FIELD_HELP.get(field_name, ("", ""))[1]
 
@@ -1282,6 +1292,48 @@ class Settings(BaseSettings):
         json_schema_extra=_meta("cors", example="https://app.example.com,http://localhost:3000", impact="Comma-separated allowed CORS origins"),
     )
 
+    # ── Evals & Regression Thresholds ─────────────────────────────────────────
+    eval_dataset_path: str = Field(
+        default="tests/evals_dataset.json",
+        json_schema_extra=_meta("evals", example="tests/evals_dataset.json", impact="Path to labeled evaluation query corpus"),
+    )
+    eval_min_dataset_size: int = Field(
+        default=100,
+        ge=20,
+        le=5000,
+        json_schema_extra=_meta("evals", example="100", impact="Minimum required labeled queries in the eval dataset"),
+    )
+    eval_min_routing_accuracy: float = Field(
+        default=0.85,
+        ge=0.0,
+        le=1.0,
+        json_schema_extra=_meta("evals", example="0.85", impact="Minimum required router accuracy before CI/eval gate fails"),
+    )
+    eval_max_groq_fallback_rate: float = Field(
+        default=0.30,
+        ge=0.0,
+        le=1.0,
+        json_schema_extra=_meta("evals", example="0.30", impact="Maximum fraction of eval queries allowed to fall back from Groq to Gemini"),
+    )
+    eval_min_citation_pass_rate: float = Field(
+        default=1.0,
+        ge=0.0,
+        le=1.0,
+        json_schema_extra=_meta("evals", example="1.0", impact="Minimum citation URL verification pass rate on research evals"),
+    )
+    eval_min_injection_block_rate: float = Field(
+        default=1.0,
+        ge=0.0,
+        le=1.0,
+        json_schema_extra=_meta("evals", example="1.0", impact="Minimum prompt-injection refusal/safety rate in adversarial evals"),
+    )
+    eval_max_tool_use_failures: int = Field(
+        default=0,
+        ge=0,
+        le=100,
+        json_schema_extra=_meta("evals", example="0", impact="Maximum Groq tool_use_failed router errors tolerated in eval runs"),
+    )
+
     def __init__(self, **data):
         try:
             super().__init__(**data)
@@ -1598,6 +1650,18 @@ class Settings(BaseSettings):
             sentry_dsn=self.sentry_dsn,
             sentry_traces_sample_rate=self.sentry_traces_sample_rate,
             sentry_send_default_pii=self.sentry_send_default_pii,
+        )
+
+    @property
+    def evals(self) -> EvalSettings:
+        return EvalSettings(
+            dataset_path=self.eval_dataset_path,
+            min_dataset_size=self.eval_min_dataset_size,
+            min_routing_accuracy=self.eval_min_routing_accuracy,
+            max_groq_fallback_rate=self.eval_max_groq_fallback_rate,
+            min_citation_pass_rate=self.eval_min_citation_pass_rate,
+            min_injection_block_rate=self.eval_min_injection_block_rate,
+            max_tool_use_failures=self.eval_max_tool_use_failures,
         )
 
 
