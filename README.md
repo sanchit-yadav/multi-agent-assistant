@@ -51,7 +51,8 @@ We separate **offline deterministic checks** (mocked LLMs, run in every CI build
 | **Eval Corpus Coverage** | `tests/evals_dataset.json` (`email`, `research`, `calendar`, `travel`, `multi_step`, `ambiguous`, `adversarial`, 6 non-English languages) | Deterministic Schema + Filter | **110 labeled queries** (threshold `>= 100`) |
 | **Frontend Checks (`frontend/`)** | ESLint, `tsc --noEmit`, Rule-0 AST check, Vitest unit tests, Next.js build, secret-leak scan | Deterministic | Passed ESLint, TypeScript, Rule-0 (`23` files), Vitest (`9/9`) |
 | **Security Audits** | `pip-audit`, `npm audit --omit=dev --audit-level=high`, `trivy` fs + secret scan (`CRITICAL,HIGH`) | Automated Scanner | Local Trivy fs scan clean (**0 vulnerabilities, 0 secrets** after dependency upgrades) |
-| **Live Routing Baseline (Pre-Expansion)** | Opt-in `RUN_LIVE_EVALS=1` (`20`-query dataset) | Real Groq + Gemini APIs | **95% (19/20)** accuracy, **729 ms** avg latency (`5` Groq `tool_use_failed` auto-recovered via Gemini); 110-query live benchmark pending approval |
+| **Live 110-Query Evals (`RUN_LIVE_EVALS=1`)** | Routing accuracy (`110` queries) + Email/Calendar/Research live suite | Real Gemini API (Groq Circuit Failover) | **95.5% (105/110)** routing accuracy (`avg_ms=3293`, `tool_use_failed=0`), live tool/citation/injection test **passed**; `max_groq_fallback_rate` gate (`<=30%`) tripped cleanly (`100%`) because local `.env` `GROQ_API_KEY` returned `401` |
+| **Live Groq Baseline (Pre-Expansion)** | Opt-in `RUN_LIVE_EVALS=1` (`20`-query dataset) | Real Groq + Gemini APIs | **95% (19/20)** accuracy, **729 ms** avg latency (`5` Groq `tool_use_failed` auto-recovered via Gemini) |
 
 > Live production stack (`https://multi-agent-assistant-omega.vercel.app` + `https://multi-agent-assistant-api.onrender.com`) has been verified end-to-end via `/health/ready` (`postgres`, `redis`, `qdrant` all `ok`), `POST /auth/demo`, browser streaming, and `DELETE /account`.
 

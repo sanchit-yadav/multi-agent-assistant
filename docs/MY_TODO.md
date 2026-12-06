@@ -14,12 +14,9 @@ Owner-only actions requiring your credentials, accounts, API spend approval, or 
 
 ## Remaining Manual Actions (Phase 8 & Maintenance)
 
-### 1. Run Expanded 110-Query Live Eval Benchmark (Opt-In API Spend Approval)
-Run live LLM evaluations against your Groq/Gemini/Tavily keys only when you choose to spend API tokens:
-```bash
-RUN_LIVE_EVALS=1 uv run pytest tests/test_evals.py -v -s
-```
-*(Or trigger **Actions -> CI Suite -> Run workflow** with `run_live_evals=true` once repository API secrets are configured in GitHub.)*
+### 1. Live 110-Query Eval Benchmark Status
+- [x] Executed live 110-query suite (`RUN_LIVE_EVALS=1 uv run pytest tests/test_evals.py -v -s`): **95.5% (105/110)** routing accuracy and live tool/citation/injection suite passed via automatic Gemini circuit-breaker failover (`avg_ms=3293`).
+- [ ] Optional: Refresh local `.env` `GROQ_API_KEY` (returned `401 Invalid API Key` locally) and re-run `RUN_LIVE_EVALS=1 uv run pytest tests/test_evals.py -v -s` to verify `EVAL_MAX_GROQ_FALLBACK_RATE=0.30` passes with Groq primary active.
 
 ### 2. Record Fresh Compressed Live Demo Clips (`< 2.5 MB` each)
 Legacy recordings in `Demo/` (`demo-streaming.gif` 29.2 MiB, `demo-collaborate.gif` 15.7 MiB, `demo-dashboard.gif` 11.0 MiB) predate the Next.js UI.
