@@ -4,11 +4,14 @@
 auth/token.json
 auth/credentials.json
 *.db
+*.sqlite*
 logs/
 __pycache__/
 *.pyc
 .pytest_cache/
+.ruff_cache/
 .coverage
 htmlcov/
 .venv/
 venv/
+private/

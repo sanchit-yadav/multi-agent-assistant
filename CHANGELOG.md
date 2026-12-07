@@ -20,7 +20,7 @@ All notable changes to **Multi-Agent Personal Assistant** are documented in this
 - **Phase 8 Evaluation & Portfolio Suite:**
   - Expanded `tests/evals_dataset.json` to 110 labeled queries (single-agent, multi-step collaboration, ambiguous, adversarial/injection, and 6 non-English languages).
   - Added configurable regression thresholds (`EVAL_*` settings) and deterministic tests for corpus coverage, Pydantic tool-argument validation, approval-gate safety, citation filtering, and injection blocking.
-  - Added `scripts/compress_demo.py`, `docs/DEMO_SCRIPT.md`, `docs/ADR.md`, `docs/RESUME.md`, `SECURITY.md`, and `CONTRIBUTING.md`.
+  - Added `scripts/compress_demo.py`, `docs/DEMO_SCRIPT.md`, `docs/ADR.md`, `SECURITY.md`, and `CONTRIBUTING.md`.
 - **Cloud Deployment & CI/CD (`.github/workflows/ci.yml`, `.github/workflows/deploy.yml`, `render.yaml`, `frontend/vercel.json`):**
   - Deployed frontend to Vercel and backend Docker service to Render (Supabase PostgreSQL, Upstash Redis TLS, Qdrant Cloud Free).
   - Full CI matrix: Python Ruff + Rule-0 + Alembic + Pytest (>=80% coverage) + PostgreSQL/Redis/Qdrant integration tests, Next.js lint/typecheck/tests/build/secret-scan, `pip-audit`, `npm audit`, and Trivy filesystem & image scans.

@@ -123,9 +123,7 @@ uv run python -m scripts.e2e_fullstack_smoke --api-url http://127.0.0.1:8000 --w
 | [docs/RUNBOOK.md](./docs/RUNBOOK.md) | Incident response, secret rotation, kill switches, backup & restore procedures |
 | [docs/SETUP_SUPABASE.md](./docs/SETUP_SUPABASE.md) | Step-by-step Supabase Auth, SMTP, JWKS, and redirect URL setup |
 | [docs/DEMO_SCRIPT.md](./docs/DEMO_SCRIPT.md) | Live Next.js recording shot list & `< 2.5 MB` compression helper (`scripts/compress_demo.py`) |
-| [docs/RESUME.md](./docs/RESUME.md) | Recruiter summary, resume bullets, 60s walkthrough, interview Q&A, LinkedIn draft |
 | [docs/PRIVACY.md](./docs/PRIVACY.md) & [docs/TERMS.md](./docs/TERMS.md) | Data retention, account deletion guarantees, and usage terms |
-| [docs/MY_TODO.md](./docs/MY_TODO.md) | Remaining manual owner tasks (demo video capture, optional live 110-query eval run) |
 | [SECURITY.md](./SECURITY.md) | Threat model, security controls, and vulnerability disclosure policy |
 | [CONTRIBUTING.md](./CONTRIBUTING.md) | Development workflow, Rule-0 checks, and pre-PR verification commands |
 | [CHANGELOG.md](./CHANGELOG.md) | Release history and key fixes |
