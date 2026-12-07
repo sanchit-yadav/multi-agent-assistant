@@ -355,15 +355,8 @@ def test_calendar_agent_injects_current_datetime_and_timezone():
     assert str(datetime.now(UTC).year) in sys_text
 
 
-def test_google_auth_no_streamlit_no_browser_in_server_and_minimal_scopes(tmp_path, monkeypatch):
-    # Ensure auth.google_auth does NOT import streamlit
-    sys.modules.pop("streamlit", None)
-    import importlib
-
+def test_google_auth_no_browser_in_server_and_minimal_scopes(tmp_path, monkeypatch):
     from auth import google_auth
-
-    importlib.reload(google_auth)
-    assert "streamlit" not in sys.modules
 
     # Missing token must raise GoogleAuthError instead of launching local browser server
     monkeypatch.setattr(google_auth, "TOKEN_PATH", str(tmp_path / "missing_token.json"))

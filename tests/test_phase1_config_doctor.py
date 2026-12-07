@@ -102,7 +102,7 @@ def test_doctor_good_and_bad_config_never_prints_secrets(monkeypatch, capsys):
         tavily_api_key="tvly_secret_token_gamma",
         app_env="development",
         app_secret_key="0123456789abcdef0123456789abcdef",
-        cors_origins="http://localhost:8501",
+        cors_origins="http://localhost:3000",
     )
 
     with (

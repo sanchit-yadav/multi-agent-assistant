@@ -2,7 +2,7 @@ import ast
 import re
 from pathlib import Path
 
-SOURCE_TARGETS = ("api", "agents", "auth", "core", "db", "tools", "app.py")
+SOURCE_TARGETS = ("api", "agents", "auth", "core", "db", "tools")
 EXCLUDED_FILES = {Path("core/config.py")}
 
 URL_RE = re.compile(r"https?://[^\s\"']+")

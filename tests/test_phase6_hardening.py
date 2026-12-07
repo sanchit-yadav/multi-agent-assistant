@@ -27,7 +27,7 @@ def test_compose_hardened_limits_readonly_no_default_secrets():
     parsed = yaml.safe_load(compose_raw)
     services = parsed["services"]
 
-    for svc_name in ("api", "web", "ui", "postgres", "redis", "qdrant"):
+    for svc_name in ("api", "web", "postgres", "redis", "qdrant"):
         svc = services[svc_name]
         assert "healthcheck" in svc, f"{svc_name} missing healthcheck"
         assert "no-new-privileges:true" in svc.get("security_opt", []), f"{svc_name} missing no-new-privileges"
@@ -35,7 +35,7 @@ def test_compose_hardened_limits_readonly_no_default_secrets():
         assert "cpus" in svc, f"{svc_name} missing cpus"
         assert "pids_limit" in svc, f"{svc_name} missing pids_limit"
 
-    for stateless_name in ("api", "web", "ui", "redis"):
+    for stateless_name in ("api", "web", "redis"):
         svc = services[stateless_name]
         assert svc.get("read_only") is True, f"{stateless_name} should set read_only: true"
         assert "ALL" in svc.get("cap_drop", []), f"{stateless_name} should drop ALL capabilities"

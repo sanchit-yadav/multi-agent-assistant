@@ -313,10 +313,6 @@ export function getFrontendConfig(): FrontendConfig {
   return cachedConfig;
 }
 
-export function resetFrontendConfigCache(): void {
-  cachedConfig = null;
-}
-
 export function getServerApiUrl(): string {
   const cfg = getFrontendConfig();
   if (typeof window !== "undefined") {

@@ -11,7 +11,7 @@ All notable changes to **Multi-Agent Personal Assistant** are documented in this
 - **Multi-Tenant Authentication & Privacy (`core/auth.py`, `api/main.py`):**
   - Supabase JWT verification via cached JWKS (`RS256`–`EdDSA`) with configurable `HS256` fallback and HMAC guest demo tokens (`POST /auth/demo`).
   - Owner-only isolation (`OWNER_USER_ID`) for live Google Workspace tools (`auth/google_auth.py`), idempotency keys on `POST /approvals/{action_id}/approve`, and cross-store export/deletion (`GET /account/export`, `DELETE /account`).
-  - Optional Cloudflare Turnstile CAPTCHA verification (`POST /auth/captcha/verify`) and sliding-window rate limits + daily spend caps (`GET /usage/caps`).
+  - Optional Cloudflare Turnstile CAPTCHA verification (`X-Turnstile-Token` on `POST /auth/demo`) and sliding-window rate limits + daily spend caps (`GET /usage/caps`).
 - **Centralized Rule-0 Configuration (`core/config.py`):** Unified Pydantic Settings model with `_meta(...)` annotations, automated `scripts.generate_config_docs` sync (`docs/CONFIGURATION.md`), `scripts.check_hardcoding`, and startup `core.doctor` diagnostics.
 - **Resilience & Observability (`core/resilience.py`, `core/observability.py`, `db/qdrant_client.py`):**
   - Closed / Open / Half-Open circuit breaker around Groq primary routing & generation with transparent Gemini fallback.

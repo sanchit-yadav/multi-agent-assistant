@@ -191,7 +191,7 @@
 | `MODEL_PRICING_JSON` | `pricing` | `str` | `{"openai/gpt-oss-120b": {"input_per_1m": 0.15...` | Optional | Public | `{"openai/gpt-oss-120b": {"input_per_1m"...` | Per-model USD per 1M input/output token rates |
 | `PRICING_DEFAULT_INPUT_PER_1M` | `pricing` | `float` | `0.2` | Optional | Public | `0.20` | Fallback input rate if model missing from MODEL_PRICING_JSON |
 | `PRICING_DEFAULT_OUTPUT_PER_1M` | `pricing` | `float` | `0.2` | Optional | Public | `0.20` | Fallback output rate if model missing from MODEL_PRICING_JSON |
-| `CORS_ORIGINS` | `cors` | `str` | `http://localhost:8501,http://127.0.0.1:8501` | Optional | Public | `https://app.example.com,http://localhos...` | Comma-separated allowed CORS origins |
+| `CORS_ORIGINS` | `cors` | `str` | `http://localhost:3000,http://127.0.0.1:3000` | Optional | Public | `https://app.example.com,http://localhos...` | Comma-separated allowed CORS origins |
 | `EVAL_DATASET_PATH` | `evals` | `str` | `tests/evals_dataset.json` | Optional | Public | `tests/evals_dataset.json` | Path to labeled evaluation query corpus |
 | `EVAL_MIN_DATASET_SIZE` | `evals` | `int` | `100` | Optional | Public | `100` | Minimum required labeled queries in the eval dataset |
 | `EVAL_MIN_ROUTING_ACCURACY` | `evals` | `float` | `0.85` | Optional | Public | `0.85` | Minimum required router accuracy before CI/eval gate fails |

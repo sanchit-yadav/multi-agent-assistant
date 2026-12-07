@@ -1288,7 +1288,7 @@ class Settings(BaseSettings):
 
     # ── CORS ──────────────────────────────────────────────────────────────────
     cors_origins: str = Field(
-        default="http://localhost:8501,http://127.0.0.1:8501",
+        default="http://localhost:3000,http://127.0.0.1:3000",
         json_schema_extra=_meta("cors", example="https://app.example.com,http://localhost:3000", impact="Comma-separated allowed CORS origins"),
     )
 

@@ -422,12 +422,6 @@ async def test_turnstile_verification_unit_and_endpoint(monkeypatch):
         ok_bad, msg_bad = await captcha.verify_turnstile_token("stale-token")
         assert ok_bad is False and "timeout-or-duplicate" in msg_bad
 
-    with patch("db.qdrant_client.ensure_collection", new=AsyncMock()):
-        with TestClient(main.app) as client:
-            with patch.object(main, "verify_turnstile_token", new=AsyncMock(return_value=(True, ""))):
-                r = client.post("/auth/captcha/verify", json={"token": "good-token"})
-                assert r.status_code == 200 and r.json()["verified"] is True
-
 
 @pytest.mark.asyncio
 async def test_retention_cleanup_preserves_active_users_and_purges_expired(tmp_path, monkeypatch):

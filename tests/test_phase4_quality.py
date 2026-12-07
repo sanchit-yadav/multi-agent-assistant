@@ -318,7 +318,6 @@ def test_dockerfile_compose_and_devcontainer_hardened():
     assert "langfuse_postgres" in compose
     assert "127.0.0.1:" in compose
     assert ":latest" not in compose
-    assert "8501" in compose
 
     devc = Path(".devcontainer/devcontainer.json").read_text(encoding="utf-8")
     assert "3.13" in devc

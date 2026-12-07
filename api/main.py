@@ -410,16 +410,6 @@ async def auth_demo(http_request: Request):
     return DemoAuthResponse(token=token, user_id=user_id)
 
 
-@app.post("/auth/captcha/verify")
-async def auth_captcha_verify(body: dict, http_request: Request):
-    ok_cap, cap_err = await verify_turnstile_token(
-        str(body.get("token") or ""), remote_ip=extract_client_ip(http_request)
-    )
-    if not ok_cap:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=cap_err)
-    return {"verified": True}
-
-
 @app.get("/auth/me", response_model=AuthMeResponse)
 async def auth_me(user: AuthenticatedUser = Depends(get_current_user)):
     return AuthMeResponse(
