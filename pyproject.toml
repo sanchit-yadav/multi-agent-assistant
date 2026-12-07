@@ -33,6 +33,7 @@ dependencies = [
     "requests>=2.34.2",
     "sqlalchemy[asyncio]>=2.0.51",
     "tavily-python>=0.7.26",
+    "tzdata>=2024.1",
     "uvicorn>=0.49.0",
 ]
 
