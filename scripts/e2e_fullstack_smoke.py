@@ -11,12 +11,13 @@ import httpx
 
 def wait_for_ready(client: httpx.Client, url: str, timeout_seconds: int = 60) -> httpx.Response:
     deadline = time.monotonic() + timeout_seconds
-    last_err: Exception | None = None
+    last_err: str | Exception | None = None
     while time.monotonic() < deadline:
         try:
             resp = client.get(url)
             if resp.status_code == 200:
                 return resp
+            last_err = f"HTTP {resp.status_code}: {resp.text[:300]}"
         except Exception as exc:
             last_err = exc
         time.sleep(2)

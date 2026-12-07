@@ -261,5 +261,7 @@ jobs:
           docker compose ps
           if [ "${{ job.status }}" != "success" ]; then
             docker compose logs --no-color --tail=100
+            docker compose logs api --no-color --tail=80 || true
+            docker compose logs web --no-color --tail=80 || true
           fi
           docker compose down -v
