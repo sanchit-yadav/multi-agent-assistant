@@ -5,6 +5,7 @@ from pydantic import EmailStr, Field, ValidationError
 
 from agents.base_agent import BaseAgent
 from core.auth import can_user_id_use_real_google_tools
+from core.config import settings
 from core.pydantic_schemas import EmailDetailAction, EmailReadAction, EmailSendAction
 
 
@@ -15,7 +16,14 @@ def propose_send_email(to: EmailStr, subject: str, body: str) -> str:
 
 
 @tool
-def read_inbox(max_results: int = Field(default=5, ge=1, le=20), query: str = "") -> str:
+def read_inbox(
+    max_results: int = Field(
+        default=settings.google.gmail_default_max_results,
+        ge=1,
+        le=settings.google.gmail_max_results_cap,
+    ),
+    query: str = "",
+) -> str:
     """List or search recent inbox emails (headers and snippets)."""
     return "read"
 

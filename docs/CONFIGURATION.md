@@ -31,6 +31,8 @@
 | `ALLOW_PUBLIC_DEMO` | `auth` | `bool` | `True` | Optional | Public | `true` | Allows POST /auth/demo guest sessions when demo_mode=true |
 | `DEMO_TOKEN_TTL_SECONDS` | `auth` | `int` | `3600` | Optional | Public | `3600` | Guest demo HMAC token lifetime in seconds |
 | `USER_TOKENS` | `auth` | `str` | `(empty)` | Optional | Secret | `{"tok-1":"owner-1"}` | JSON or CSV user_id:token map for API access |
+| `LEGACY_TOKENS_ENABLED` | `auth` | `bool | None` | `None` | Optional | Public | `false` | Allow static USER_TOKENS bearer auth (defaults false in production, true otherwise) |
+| `MIN_APP_SECRET_LENGTH` | `auth` | `int` | `16` | Optional | Public | `16` | Minimum character length enforced on APP_SECRET_KEY |
 | `OWNER_USER_ID` | `auth` | `str` | `` | Optional | Public | `owner-1` | Only user allowed to execute live Gmail/Calendar actions |
 | `TRUSTED_PROXIES` | `auth` | `str` | `` | Optional | Public | `127.0.0.1,10.0.0.0/8` | CIDRs allowed to supply X-Forwarded-For/X-Real-IP |
 | `SESSION_ID_PATTERN` | `auth` | `str` | `^[A-Za-z0-9_-]{1,64}$` | Optional | Public | `^[A-Za-z0-9_-]{1,64}$` | Regex validating session_id parameters |

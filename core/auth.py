@@ -203,6 +203,9 @@ def verify_user_token(token: str) -> AuthenticatedUser | None:
     if supabase_user is not None:
         return supabase_user
 
+    if not settings.auth.legacy_tokens_enabled:
+        return None
+
     token_map = _parse_token_map(settings.user_tokens)
     token_hash = _hash_token(token)
     matched_user_id: str | None = None

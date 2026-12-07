@@ -144,3 +144,33 @@ def test_oversized_chat_message_rejected():
 def test_invalid_agent_mode_rejected():
     with pytest.raises(ValidationError):
         ChatRequest(message="Hello", agent_mode="finance")
+
+
+def test_agent_tool_schemas_use_configured_bounds():
+    from agents.calendar_agent import list_upcoming_events, propose_create_event
+    from agents.email_agent import read_inbox
+    from core.config import settings
+
+    read_schema = read_inbox.args_schema
+    assert read_schema(max_results=settings.google.gmail_default_max_results).max_results == settings.google.gmail_default_max_results
+    with pytest.raises(ValidationError):
+        read_schema(max_results=settings.google.gmail_max_results_cap + 1)
+
+    create_schema = propose_create_event.args_schema
+    assert (
+        create_schema(title="Sync", date="2026-12-20", time="10:00", duration_hours=settings.google.calendar_max_duration_hours).duration_hours
+        == settings.google.calendar_max_duration_hours
+    )
+    with pytest.raises(ValidationError):
+        create_schema(
+            title="Sync",
+            date="2026-12-20",
+            time="10:00",
+            duration_hours=settings.google.calendar_max_duration_hours + 1,
+        )
+
+    list_schema = list_upcoming_events.args_schema
+    assert list_schema(days_ahead=settings.google.calendar_default_days_ahead).days_ahead == settings.google.calendar_default_days_ahead
+    with pytest.raises(ValidationError):
+        list_schema(days_ahead=settings.google.calendar_max_days_ahead + 1)
+

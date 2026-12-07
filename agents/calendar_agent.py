@@ -16,7 +16,7 @@ def propose_create_event(
     title: str,
     date: str,
     time: str,
-    duration_hours: int = Field(default=1, ge=1, le=24),
+    duration_hours: int = Field(default=1, ge=1, le=settings.google.calendar_max_duration_hours),
     description: str = "",
     timezone: str | None = None,
 ) -> str:
@@ -25,7 +25,13 @@ def propose_create_event(
 
 
 @tool
-def list_upcoming_events(days_ahead: int = Field(default=7, ge=1, le=90)) -> str:
+def list_upcoming_events(
+    days_ahead: int = Field(
+        default=settings.google.calendar_default_days_ahead,
+        ge=1,
+        le=settings.google.calendar_max_days_ahead,
+    ),
+) -> str:
     """List upcoming Google Calendar events for the next N days."""
     return "list"
 

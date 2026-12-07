@@ -129,6 +129,8 @@ class AuthSettings(BaseModel):
     demo_mode: bool
     allow_public_demo: bool
     demo_token_ttl_seconds: int
+    legacy_tokens_enabled: bool
+    min_app_secret_length: int
     user_tokens: str
     owner_user_id: str
     trusted_proxies: str
@@ -481,6 +483,16 @@ class Settings(BaseSettings):
     user_tokens: str = Field(
         default="",
         json_schema_extra=_meta("auth", secret=True, example='{"tok-1":"owner-1"}', impact="JSON or CSV user_id:token map for API access"),
+    )
+    legacy_tokens_enabled: bool | None = Field(
+        default=None,
+        json_schema_extra=_meta("auth", example="false", impact="Allow static USER_TOKENS bearer auth (defaults false in production, true otherwise)"),
+    )
+    min_app_secret_length: int = Field(
+        default=16,
+        ge=8,
+        le=128,
+        json_schema_extra=_meta("auth", example="16", impact="Minimum character length enforced on APP_SECRET_KEY"),
     )
     owner_user_id: str = Field(
         default="",
@@ -1354,7 +1366,7 @@ class Settings(BaseSettings):
         """Fail fast outside local development/test when default secrets remain configured."""
         if self.is_development:
             return
-        if self.app_secret_key.strip() in _INSECURE_SECRET_VALUES or len(self.app_secret_key.strip()) < 16:
+        if self.app_secret_key.strip() in _INSECURE_SECRET_VALUES or len(self.app_secret_key.strip()) < self.min_app_secret_length:
             raise ConfigError(
                 "APP_SECRET_KEY must be set to a strong non-default secret (>=16 chars) outside development. "
                 "Generate one via `python -c \"import secrets; print(secrets.token_hex(32))\"`."
@@ -1418,6 +1430,12 @@ class Settings(BaseSettings):
             demo_mode=self.demo_mode,
             allow_public_demo=self.allow_public_demo,
             demo_token_ttl_seconds=self.demo_token_ttl_seconds,
+            legacy_tokens_enabled=(
+                (not self.is_production)
+                if self.legacy_tokens_enabled is None
+                else bool(self.legacy_tokens_enabled)
+            ),
+            min_app_secret_length=self.min_app_secret_length,
             user_tokens=self.user_tokens,
             owner_user_id=self.owner_user_id,
             trusted_proxies=self.trusted_proxies,

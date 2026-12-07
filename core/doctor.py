@@ -168,17 +168,33 @@ async def run_doctor_async(settings_obj: Settings | None = None, check_models: b
             results.append(CheckResult(name, "pass", "Configured (redacted)"))
 
     sec = settings_obj.app_secret_key.strip()
-    if len(sec) < 16 or _looks_placeholder(sec) or "change-me" in sec.lower():
+    min_sec = settings_obj.auth.min_app_secret_length
+    if len(sec) < min_sec or _looks_placeholder(sec) or "change-me" in sec.lower():
         results.append(
             CheckResult(
                 "APP_SECRET_KEY",
                 "fail",
                 "Weak or default secret key",
-                "Generate >=32 hex chars: `python -c \"import secrets; print(secrets.token_hex(32))\"`",
+                f"Generate >=32 hex chars (min {min_sec}): `python -c \"import secrets; print(secrets.token_hex(32))\"`",
             )
         )
     else:
         results.append(CheckResult("APP_SECRET_KEY", "pass", f"Configured (length={len(sec)})"))
+
+    if settings_obj.auth.legacy_tokens_enabled:
+        if settings_obj.is_production:
+            results.append(
+                CheckResult(
+                    "LEGACY_TOKENS",
+                    "warn",
+                    "Static USER_TOKENS enabled in production; prefer Supabase JWT auth only",
+                    "Unset LEGACY_TOKENS_ENABLED or set LEGACY_TOKENS_ENABLED=false in production.",
+                )
+            )
+        else:
+            results.append(CheckResult("LEGACY_TOKENS", "pass", "Static USER_TOKENS enabled (non-production)"))
+    else:
+        results.append(CheckResult("LEGACY_TOKENS", "pass", "Disabled (Supabase/demo auth active)"))
 
     origins = settings_obj.cors.origins
     if not origins or "*" in origins:

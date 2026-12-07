@@ -289,15 +289,15 @@ class LimitsMetaOut(BaseModel):
     pagination_default_limit:        int
     pagination_max_limit:            int
     pending_action_ttl_minutes:      int
-    max_concurrent_streams_per_user: int = 2
-    daily_app_llm_calls_limit:       int = 5000
-    daily_user_llm_calls_limit:      int = 200
-    daily_app_tokens_limit:          int = 5000000
-    daily_user_tokens_limit:         int = 200000
-    daily_app_searches_limit:        int = 2000
-    daily_user_searches_limit:       int = 100
-    daily_app_embeddings_limit:      int = 5000
-    daily_user_embeddings_limit:     int = 200
+    max_concurrent_streams_per_user: int
+    daily_app_llm_calls_limit:       int
+    daily_user_llm_calls_limit:      int
+    daily_app_tokens_limit:          int
+    daily_user_tokens_limit:         int
+    daily_app_searches_limit:        int
+    daily_user_searches_limit:       int
+    daily_app_embeddings_limit:      int
+    daily_user_embeddings_limit:     int
 
 
 class FeaturesMetaOut(BaseModel):

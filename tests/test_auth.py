@@ -403,3 +403,72 @@ async def test_supabase_jwks_client_init_and_admin_delete_http(monkeypatch):
     no_key_ok, no_key_err = await auth.delete_supabase_auth_user("supa-u3")
     assert no_key_ok is False and "SUPABASE_SERVICE_ROLE_KEY" in no_key_err
 
+
+@pytest.mark.asyncio
+async def test_legacy_user_tokens_disabled_in_production_and_reported_by_doctor(monkeypatch):
+    from core import auth, doctor
+    from core.config import Settings, settings
+
+    monkeypatch.setattr(settings, "user_tokens", '{"tok-legacy":"dev-owner"}')
+    monkeypatch.setattr(settings, "owner_user_id", "dev-owner")
+
+    # Accepted by default in development
+    monkeypatch.setattr(settings, "app_env", "development")
+    monkeypatch.setattr(settings, "legacy_tokens_enabled", None)
+    assert settings.auth.legacy_tokens_enabled is True
+    dev_user = auth.verify_user_token("tok-legacy")
+    assert dev_user is not None and dev_user.user_id == "dev-owner" and dev_user.auth_method == "token"
+
+    # Rejected by default when APP_ENV=production
+    monkeypatch.setattr(settings, "app_env", "production")
+    monkeypatch.setattr(settings, "legacy_tokens_enabled", None)
+    assert settings.auth.legacy_tokens_enabled is False
+    assert auth.verify_user_token("tok-legacy") is None
+
+    # Explicit override re-enables legacy tokens if set
+    monkeypatch.setattr(settings, "legacy_tokens_enabled", True)
+    assert settings.auth.legacy_tokens_enabled is True
+    assert auth.verify_user_token("tok-legacy") is not None
+
+    # Doctor checks: production default (disabled -> pass) vs explicitly enabled (-> warn)
+    prod_disabled = Settings(
+        _env_file=None,
+        groq_api_key="gsk_real_key_1234",
+        gemini_api_key="AIzaRealKey1234567890",
+        tavily_api_key="tvly-real_key_1234",
+        app_env="production",
+        app_secret_key="0123456789abcdef0123456789abcdef",
+        database_url="postgresql+asyncpg://prod:pw@db.example.com:5432/app",
+        redis_url="rediss://default:pw@cache.example.com:6379/0",
+        cors_origins="https://app.example.com",
+        demo_mode=False,
+        allow_public_demo=False,
+    )
+    prod_enabled = Settings(
+        _env_file=None,
+        groq_api_key="gsk_real_key_1234",
+        gemini_api_key="AIzaRealKey1234567890",
+        tavily_api_key="tvly-real_key_1234",
+        app_env="production",
+        app_secret_key="0123456789abcdef0123456789abcdef",
+        database_url="postgresql+asyncpg://prod:pw@db.example.com:5432/app",
+        redis_url="rediss://default:pw@cache.example.com:6379/0",
+        cors_origins="https://app.example.com",
+        demo_mode=False,
+        allow_public_demo=False,
+        legacy_tokens_enabled=True,
+    )
+    with (
+        patch.object(doctor, "_check_postgres_and_migrations", new=AsyncMock(return_value=("pass", "ok", ""))),
+        patch.object(doctor, "check_redis_health", new=AsyncMock(return_value="ok")),
+        patch.object(doctor, "check_qdrant_health", new=AsyncMock(return_value="ok")),
+    ):
+        _, res_off = await doctor.run_doctor_async(settings_obj=prod_disabled)
+        _, res_on = await doctor.run_doctor_async(settings_obj=prod_enabled)
+
+    map_off = {c.name: c.status for c in res_off}
+    map_on = {c.name: c.status for c in res_on}
+    assert map_off["LEGACY_TOKENS"] == "pass"
+    assert map_on["LEGACY_TOKENS"] == "warn"
+
+
