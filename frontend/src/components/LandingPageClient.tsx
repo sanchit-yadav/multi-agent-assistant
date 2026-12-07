@@ -121,7 +121,7 @@ export function LandingPageClient({
             </div>
 
             <h1 className="text-3xl font-bold tracking-tight text-slate-50 sm:text-5xl lg:leading-[1.12]">
-              {meta ? meta.app_tagline : "Enterprise Multi-Agent Orchestration"}
+              {meta ? meta.app_tagline : "Loading assistant configuration..."}
             </h1>
 
             <p className="max-w-2xl text-base leading-relaxed text-slate-300 sm:text-lg">
