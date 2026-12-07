@@ -78,6 +78,7 @@ def setup_error_tracking() -> bool:
 
 
 def setup_langsmith():
+    """Enable LangChain/LangGraph tracing env vars (uses transitive `langsmith` from `langchain-core`)."""
     if not settings.langsmith_api_key:
         return
     os.environ["LANGCHAIN_TRACING_V2"] = "true"
