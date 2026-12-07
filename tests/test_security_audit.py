@@ -395,8 +395,7 @@ async def test_stream_idempotency_concurrent_streams_and_recipient_domain_guard(
 
 
 @pytest.mark.asyncio
-async def test_turnstile_verification_unit_and_endpoint(monkeypatch):
-    from api import main
+async def test_turnstile_verification_unit(monkeypatch):
     from core import captcha
     from core.config import settings
 

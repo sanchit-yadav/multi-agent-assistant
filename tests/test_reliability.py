@@ -1,6 +1,5 @@
 import base64
 import json
-import sys
 from datetime import UTC, datetime
 from unittest.mock import AsyncMock, MagicMock, patch
 
