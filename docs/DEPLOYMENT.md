@@ -92,7 +92,7 @@ Because frontend (`vercel.app`) and API (`onrender.com`) run on two separate HTT
 - `scrub_sentry_event()` in [core/observability.py](../core/observability.py) strips `authorization`, `cookie`, `set-cookie`, `x-api-key`, passwords/tokens, raw emails/IPs, and applies `redact_pii()` before events leave FastAPI. *(If enabling Sentry in production, add `sentry-sdk[fastapi]` to your deployment image/dependencies.)*
 
 ### Backup & Restore (PostgreSQL & Qdrant)
-Use the portable backup utility [scripts/backup_restore.py](../scripts/backup_restore.py) (tested locally in `tests/test_phase7_ops_deploy.py`) or native tools:
+Use the portable backup utility [scripts/backup_restore.py](../scripts/backup_restore.py) (tested locally in `tests/test_deploy_ops.py`) or native tools:
 ```bash
 # Portable JSON archive of all ORM tables + Qdrant vector collection:
 uv run python -m scripts.backup_restore backup --dir ./backups/2026-12-04
