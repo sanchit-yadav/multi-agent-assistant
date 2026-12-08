@@ -10,6 +10,8 @@ All notable changes to **Multi-Agent Personal Assistant** are documented in this
 - Disambiguated `ROUTE_PROMPT` and `COLLABORATE_PROMPT` (`core/orchestrator.py`) between `travel` (coordinates, nearby places/dining, attractions, museums, itineraries) and `research` / `email` without modifying `tests/evals_dataset.json` labels.
 - Added blind 30-query human-labeling generator and Cohen's kappa scorer (`scripts/eval_human_labels.py`, `tests/human_label_sample_30.json`).
 - Updated `README.md` and `docs/ADR.md` to mark the `110`-query evaluation corpus explicitly as **self-authored** and report separated Groq-primary vs Gemini-only routing metrics (`2026-12-07` & `2026-12-08`), fallback rate, `tool_use_failed`, avg/p95 latency, and approximate USD cost.
+- Added mocked Playwright browser E2E tests (`frontend/e2e/app.spec.ts`, `frontend/playwright.config.ts`) and wired Chromium E2E runs into `.github/workflows/ci.yml`.
+- Replaced legacy demo recordings with compressed Next.js GIF walkthroughs (`Demo/01-landing-and-search.gif` at `2.01 MB` and `Demo/02-signup-and-email.gif` at `0.86 MB`) linked in `README.md`.
 
 ---
 

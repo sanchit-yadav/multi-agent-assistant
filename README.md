@@ -20,6 +20,14 @@ Production multi-agent AI assistant built with **LangGraph**, **FastAPI**, **Nex
 
 ---
 
+## Demo Previews
+
+| Landing, Guest Demo & Live Research Streaming (`2.01 MB`) | Sign-Up, Collaborate Flow & Email Approval Gate (`0.86 MB`) |
+|---|---|
+| ![Landing & Research Streaming Demo](./Demo/01-landing-and-search.gif) | ![Sign-Up & Email Approval Demo](./Demo/02-signup-and-email.gif) |
+
+---
+
 ## System Architecture
 
 ```mermaid
