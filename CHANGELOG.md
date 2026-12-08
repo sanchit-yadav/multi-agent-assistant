@@ -4,6 +4,15 @@ All notable changes to **Multi-Agent Personal Assistant** are documented in this
 
 ---
 
+## [Unreleased]
+
+### Changed
+- Disambiguated `ROUTE_PROMPT` and `COLLABORATE_PROMPT` (`core/orchestrator.py`) between `travel` (coordinates, nearby places/dining, attractions, museums, itineraries) and `research` / `email` without modifying `tests/evals_dataset.json` labels.
+- Added blind 30-query human-labeling generator and Cohen's kappa scorer (`scripts/eval_human_labels.py`, `tests/human_label_sample_30.json`).
+- Updated `README.md` and `docs/ADR.md` to mark the `110`-query evaluation corpus explicitly as **self-authored** and report separated Groq-primary vs Gemini-only routing metrics (`2026-12-07` & `2026-12-08`), fallback rate, `tool_use_failed`, avg/p95 latency, and approximate USD cost.
+
+---
+
 ## [2.1.0] - 2026-12-06
 
 ### Added

@@ -41,6 +41,9 @@ Concise records of major architectural decisions, alternatives evaluated, and op
   - *Single provider (`Groq` or `Gemini` only):* Single point of failure under provider outages or schema hiccups.
   - *Blind retry loops without circuit breaker:* Adds tail latency on every request during an active outage.
 - **Trade-offs:** Cross-provider fallback increases per-request latency by ~1s when triggered and mixes two pricing tables (tracked separately per turn in `PricingSettings`).
+- **Measured Verification (`2026-12-07` & `2026-12-08`, self-authored `n=110`):**
+  - *Groq-primary (`openai/gpt-oss-120b`, `method=json_schema`, `strict=true`):* **99.09% (109/110)** across two runs (`avg_ms=2289`/`2812`, `p95_ms=4104`/`3933`, `0%` fallback, `0` `tool_use_failed`, `~$0.0116`/run) and **98.18% (108/110)** (`avg_ms=2203`, `0` fallbacks, `0` `tool_use_failed`) in official `RUN_LIVE_EVALS=1` pytest; pre-prompt-fix baseline was **92.73% (102/110)** x2.
+  - *Gemini-only (`gemini-3.5-flash-lite`, circuit opened):* **98.18% (108/110)** on Run 1 (`avg_ms=3467`, `p95_ms=34576`, `~$0.0034`, `2` transient `429`/`503` errors) and **72.73% (80/110)** on Run 2 (`80/80` before hitting free-tier `500 RPD` cap on the final 30 queries).
 
 ---
 

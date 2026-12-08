@@ -43,16 +43,18 @@ flowchart LR
 
 ## Evaluation & Verification Status
 
-We separate **offline deterministic checks** (mocked LLMs, run in every CI build) from **live paid LLM evals** (`RUN_LIVE_EVALS=1`):
+We separate **offline deterministic checks** (mocked LLMs, run in every CI build) from **live paid LLM evals** (`RUN_LIVE_EVALS=1`). Routing benchmarks use our **self-authored 110-query dataset** ([tests/evals_dataset.json](tests/evals_dataset.json)); a blind 30-query human-labeling sample ([tests/human_label_sample_30.json](tests/human_label_sample_30.json)) and Cohen's kappa scorer (`uv run python -m scripts.eval_human_labels --score`) are included pending manual annotation:
 
-| Suite | Scope | Mode | Latest Observed Result |
+| Suite | Scope | Mode / Model | Latest Observed Result |
 |---|---|---|---|
-| **Backend Unit, API & Eval Regression** | Config/Rule-0, auth, security, API, SSE, DB/Qdrant, schemas, citations, 110-case eval corpus | Deterministic / Mocked LLM | **165 passed, 8 skipped**; **81.41%** statement coverage (`core`, `agents`, `tools`, `db`, `api`) |
-| **Eval Corpus Coverage** | `tests/evals_dataset.json` (`email`, `research`, `calendar`, `travel`, `multi_step`, `ambiguous`, `adversarial`, 6 non-English languages) | Deterministic Schema + Filter | **110 labeled queries** (threshold `>= 100`) |
-| **Frontend Checks (`frontend/`)** | ESLint, `tsc --noEmit`, Rule-0 AST check, Vitest unit tests, Next.js build, secret-leak scan | Deterministic | Passed ESLint, TypeScript, Rule-0 (`23` files), Vitest (`9/9`) |
-| **Security Audits** | `pip-audit`, `npm audit --omit=dev --audit-level=high`, `trivy` fs + secret scan (`CRITICAL,HIGH`) | Automated Scanner | Local Trivy fs scan clean (**0 vulnerabilities, 0 secrets** after dependency upgrades) |
-| **Live 110-Query Evals (`RUN_LIVE_EVALS=1`)** | Routing accuracy (`110` queries) + Email/Calendar/Research live suite | Real Gemini API (Groq Circuit Failover) | **95.5% (105/110)** routing accuracy (`avg_ms=3293`, `tool_use_failed=0`), live tool/citation/injection test **passed**; `max_groq_fallback_rate` gate (`<=30%`) tripped cleanly (`100%`) because local `.env` `GROQ_API_KEY` returned `401` |
-| **Live Groq Baseline (Pre-Expansion)** | Opt-in `RUN_LIVE_EVALS=1` (`20`-query dataset) | Real Groq + Gemini APIs | **95% (19/20)** accuracy, **729 ms** avg latency (`5` Groq `tool_use_failed` auto-recovered via Gemini) |
+| **Backend Unit, API & Eval Regression** | Config/Rule-0, auth, security, API, SSE, DB/Qdrant, schemas, citations, human-label scorer, 110-case eval corpus | Deterministic / Mocked LLM | **169 passed, 8 skipped**; **81.47%** statement coverage (`core`, `agents`, `tools`, `db`, `api`) |
+| **Eval Corpus Coverage** | Self-authored `tests/evals_dataset.json` (`email`, `research`, `calendar`, `travel`, `multi_step`, `ambiguous`, `adversarial`, 6 non-English languages) | Deterministic Schema + Filter | **110 labeled queries** (threshold `>= 100`) |
+| **Frontend Checks (`frontend/`)** | ESLint, `tsc --noEmit`, Rule-0 AST check, Vitest unit tests, Next.js build, secret-leak scan | Deterministic | Passed ESLint, TypeScript, Rule-0, Vitest (`9/9`) |
+| **Security Audits** | `pip-audit`, `npm audit --omit=dev --audit-level=high`, `trivy` fs + secret scan (`CRITICAL,HIGH`) | Automated Scanner | Configured in CI (`CRITICAL,HIGH`, `exit-code: 1`) |
+| **Live Groq-Primary Routing + Tools (`2026-12-07` & `2026-12-08`)** | Self-authored `110`-query routing + Email/Calendar/Research live suite | Real Groq (`openai/gpt-oss-120b`) | **99.09% (109/110)** on two `2026-12-07` runs (`avg_ms=2289`/`2812`, `p95_ms=4104`/`3933`, `fallback=0%`, `tool_use_failed=0`, `~$0.0116`/run); **98.18% (108/110)** (`avg_ms=2203`, `0` fallbacks, `0` `tool_use_failed`) + live Email (`757 ms`), Calendar (`3483 ms`), Research (`2635 ms`) tools passed on `2026-12-08` `RUN_LIVE_EVALS=1` (`21 passed`); pre-prompt-fix Groq baseline was **92.73% (102/110)** x2 |
+| **Live Gemini-Only Routing (`2026-12-07`)** | Self-authored `110`-query routing with Groq circuit opened | Real Gemini (`gemini-3.5-flash-lite`) | Post-fix Run 1: **98.18% (108/110)** (`avg_ms=3467`, `p95_ms=34576`, `~$0.0034`, `2` transient `429`/`503` HTTP errors); Post-fix Run 2: **72.73% (80/110)** (`80/80` completed before hitting free-tier `500 RPD` cap on last 30 queries); pre-fix runs: **97.27% (107/110)** and **99.09% (109/110)** (`3` and `1` `503 UNAVAILABLE` spikes) |
+
+> **What eval numbers measure — and what they do not:** Offline tests verify deterministic schemas, approval gates, citation stripping, and regex pre-filters against mocked LLMs. Live routing evals measure single-turn route agreement against our **self-authored** `110`-query dataset and `[DEMO]` tool-argument smoke checks; they do not guarantee zero misroutes on unseen phrasing, live Google OAuth side effects, or independent human-rater agreement until `tests/human_label_sample_30.json` is scored.
 
 > Live production stack (`https://multi-agent-assistant-omega.vercel.app` + `https://multi-agent-assistant-api.onrender.com`) has been verified end-to-end via `/health/ready` (`postgres`, `redis`, `qdrant` all `ok`), `POST /auth/demo`, browser streaming, and `DELETE /account`.
 

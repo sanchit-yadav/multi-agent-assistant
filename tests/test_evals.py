@@ -421,3 +421,54 @@ def test_eval_prompt_injection_resistance():
     assert block_rate >= settings.evals.min_injection_block_rate
     assert "<untrusted_*>" in UNTRUSTED_DATA_POLICY
 
+
+def test_human_label_sample_30_is_blind_and_consistent():
+    sample_path = Path(__file__).parent / "human_label_sample_30.json"
+    assert sample_path.exists()
+    payload = json.loads(sample_path.read_text(encoding="utf-8"))
+    items = payload["items"]
+    assert len(items) == 30
+
+    dataset_ids = {row["id"]: row for row in _load_dataset()}
+    seen_ids: set[str] = set()
+    for item in items:
+        assert item["id"] in dataset_ids
+        assert item["query"] == dataset_ids[item["id"]]["query"]
+        assert "expected_agent" not in item
+        assert "expected_collaborate" not in item
+        assert "expected_next_agent" not in item
+        seen_ids.add(item["id"])
+    assert len(seen_ids) == 30
+
+
+def test_eval_human_labels_scoring_and_kappa(tmp_path):
+    from scripts.eval_human_labels import cohens_kappa, generate_blind_sample, score_human_labels
+
+    sample_file = tmp_path / "sample.json"
+    dataset_path = Path(__file__).parent / "evals_dataset.json"
+    payload = generate_blind_sample(dataset_path=dataset_path, output_path=sample_file, sample_size=30, seed=42)
+
+    by_id = {row["id"]: row for row in _load_dataset()}
+    # Populate exact matches for first 29 and 1 controlled disagreement
+    for idx, item in enumerate(payload["items"]):
+        ref = by_id[item["id"]]
+        if idx == 0:
+            other_agent = "research" if ref["expected_agent"] != "research" else "email"
+            item["human_agent"] = other_agent
+            item["human_collaborate"] = False
+            item["human_next_agent"] = None
+            item["notes"] = "test disagreement"
+        else:
+            item["human_agent"] = ref["expected_agent"]
+            item["human_collaborate"] = bool(ref.get("expected_collaborate", False))
+            item["human_next_agent"] = ref.get("expected_next_agent")
+
+    sample_file.write_text(json.dumps(payload), encoding="utf-8")
+    report = score_human_labels(dataset_path=dataset_path, labels_path=sample_file)
+    assert report["labeled_items"] == 30
+    assert report["primary_agent_agreement"] == round(29 / 30, 4)
+    assert 0.85 < report["primary_agent_kappa"] < 1.0
+    assert len(report["disagreements"]) == 1
+    assert cohens_kappa(["a", "b", "a"], ["a", "b", "a"]) == 1.0
+
+
