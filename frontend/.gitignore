@@ -7,3 +7,6 @@ out/
 next-env.d.ts
 coverage/
 *.tsbuildinfo
+playwright-report/
+test-results/
+blob-report/
