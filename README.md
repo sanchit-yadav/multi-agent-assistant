@@ -3,8 +3,6 @@
 Production multi-agent AI assistant built with **LangGraph**, **FastAPI**, **Next.js 16**, **Supabase Auth & PostgreSQL**, **Redis**, **Qdrant**, and dual-provider **Groq -> Gemini** failover with human-in-the-loop approvals.
 
 - **Live Web App:** <https://multi-agent-assistant-omega.vercel.app>
-- **Live API & OpenAPI Docs:** <https://multi-agent-assistant-api.onrender.com/docs>
-- **API Readiness Probe:** <https://multi-agent-assistant-api.onrender.com/health/ready>
 
 ---
 
