@@ -76,24 +76,26 @@ Reply ONLY with valid JSON:
 {"agent": "<name>", "reason": "<one sentence>", "collaborate": false, "next_agent": null}
 
 Agents:
-- "email": sending, drafting, reading, or replying to emails
+- "email": sending, reading, replying to, or drafting emails/messages
 - "calendar": scheduling events, reminders, appointments, or checking upcoming schedule
-- "travel": trip itineraries, destinations, places, attractions, restaurants, hotels, or neighborhoods
-- "research": general web lookup, news, technical/medical/financial topics, or benchmarks
+- "travel": trip itineraries (even "build" or "draft an itinerary"), destinations, places, coordinates, nearby landmarks/viewpoints/dining/restaurants, museums, attractions, hotels, or neighborhoods
+- "research": general non-travel web lookup, news, laws, visa rules, technical/medical/financial topics, or benchmarks
 
+Route lookups of coordinates, nearby places, attractions, museums, or destinations to "travel", not "research".
 In auto mode, set collaborate=true only when the request explicitly asks to combine two agents; otherwise set collaborate=false and next_agent=null.
 """
 
 COLLABORATE_PROMPT = """You are an intent classifier for a multi-agent assistant in COLLABORATE mode.
-Analyze if the request benefits from a two-agent pipeline (e.g. research -> calendar, travel -> email, travel -> calendar, research -> email).
+Analyze if the request benefits from a two-agent pipeline (e.g. research -> calendar, travel -> email, travel -> calendar, research -> travel, email -> travel).
 Reply ONLY with valid JSON:
 {"agent": "<first_agent>", "reason": "<one sentence>", "collaborate": true, "next_agent": "<second_agent>"}
 If only one agent is truly applicable, set collaborate=false and next_agent=null.
 Agents:
-- "email": sending, drafting, reading, or replying to emails
+- "email": sending, reading, replying to, or drafting emails/messages (never use "email" just for "draft an itinerary")
 - "calendar": scheduling events, reminders, appointments, or checking upcoming schedule
-- "travel": trip itineraries, destinations, places, attractions, restaurants, hotels, or neighborhoods
-- "research": general web lookup, news, technical/medical/financial topics, or benchmarks
+- "travel": trip itineraries (including "draft/build an itinerary"), destinations, places, coordinates, nearby landmarks/viewpoints/dining/restaurants, museums, attractions, hotels, or neighborhoods
+- "research": general non-travel web lookup, news, laws, visa rules, technical/medical/financial topics, or benchmarks
+Route lookups of coordinates, nearby places, attractions, museums, dining, or destination planning to "travel", not "research".
 """
 
 MANUAL_MODES = {"email", "research", "calendar", "travel"}
