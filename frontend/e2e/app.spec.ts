@@ -1,5 +1,5 @@
 import { expect, test } from "@playwright/test";
-import { installApiMocks } from "./mocks";
+import { installApiMocks, MOCK_META } from "./mocks";
 
 test.describe("Multi-Agent Assistant End-to-End Flow (Mocked Backend)", () => {
   test("landing -> guest demo -> streamed chat -> pending approval -> telemetry/logs -> sign out", async ({
@@ -67,6 +67,40 @@ test.describe("Multi-Agent Assistant End-to-End Flow (Mocked Backend)", () => {
 
     await page.goto("/terms");
     await expect(page.getByRole("heading").first()).toBeVisible();
+
+    expect(pageErrors).toEqual([]);
+  });
+
+  test("degraded or cold-starting /meta shows retry banner and recovers cleanly", async ({ page }) => {
+    const pageErrors: string[] = [];
+    page.on("pageerror", (err) => pageErrors.push(err.message));
+
+    await installApiMocks(page);
+    let failMeta = true;
+    await page.route("**/meta", async (route) => {
+      if (failMeta) {
+        await route.fulfill({
+          status: 503,
+          contentType: "application/json",
+          body: JSON.stringify({ detail: "Service waking up" }),
+        });
+        return;
+      }
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify(MOCK_META),
+      });
+    });
+
+    await page.goto("/");
+    await expect(page.getByText("Backend metadata unavailable")).toBeVisible();
+    await expect(page.getByText(/wake from idle sleep/i)).toBeVisible();
+
+    failMeta = false;
+    await page.getByRole("button", { name: "Retry Connection" }).click();
+    await expect(page.getByText("4 Active Agents")).toBeVisible();
+    await expect(page.getByText("Backend metadata unavailable")).toBeHidden();
 
     expect(pageErrors).toEqual([]);
   });

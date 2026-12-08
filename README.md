@@ -57,7 +57,7 @@ We separate **offline deterministic checks** (mocked LLMs, run in every CI build
 |---|---|---|---|
 | **Backend Unit, API & Eval Regression** | Config/Rule-0, auth, security, API, SSE, DB/Qdrant, schemas, citations, human-label scorer, 110-case eval corpus | Deterministic / Mocked LLM | **169 passed, 8 skipped**; **81.47%** statement coverage (`core`, `agents`, `tools`, `db`, `api`) |
 | **Eval Corpus Coverage** | Self-authored `tests/evals_dataset.json` (`email`, `research`, `calendar`, `travel`, `multi_step`, `ambiguous`, `adversarial`, 6 non-English languages) | Deterministic Schema + Filter | **110 labeled queries** (threshold `>= 100`) |
-| **Frontend Checks (`frontend/`)** | ESLint, `tsc --noEmit`, Rule-0 AST check, Vitest unit tests, Next.js build, secret-leak scan | Deterministic | Passed ESLint, TypeScript, Rule-0, Vitest (`9/9`) |
+| **Frontend Checks (`frontend/`)** | ESLint, `tsc --noEmit`, Rule-0 AST check, Vitest unit tests, Playwright Chromium E2E, Next.js build, secret-leak scan | Deterministic / Mocked Backend | Passed ESLint, TypeScript, Rule-0 (`23` files), Vitest (`9/9`), Playwright E2E (`3/3`), bundle secret scan (`31` files, `0` leaked) |
 | **Security Audits** | `pip-audit`, `npm audit --omit=dev --audit-level=high`, `trivy` fs + secret scan (`CRITICAL,HIGH`) | Automated Scanner | Configured in CI (`CRITICAL,HIGH`, `exit-code: 1`) |
 | **Live Groq-Primary Routing + Tools (`2026-12-07` & `2026-12-08`)** | Self-authored `110`-query routing + Email/Calendar/Research live suite | Real Groq (`openai/gpt-oss-120b`) | **99.09% (109/110)** on two `2026-12-07` runs (`avg_ms=2289`/`2812`, `p95_ms=4104`/`3933`, `fallback=0%`, `tool_use_failed=0`, `~$0.0116`/run); **98.18% (108/110)** (`avg_ms=2203`, `0` fallbacks, `0` `tool_use_failed`) + live Email (`757 ms`), Calendar (`3483 ms`), Research (`2635 ms`) tools passed on `2026-12-08` `RUN_LIVE_EVALS=1` (`21 passed`); pre-prompt-fix Groq baseline was **92.73% (102/110)** x2 |
 | **Live Gemini-Only Routing (`2026-12-07`)** | Self-authored `110`-query routing with Groq circuit opened | Real Gemini (`gemini-3.5-flash-lite`) | Post-fix Run 1: **98.18% (108/110)** (`avg_ms=3467`, `p95_ms=34576`, `~$0.0034`, `2` transient `429`/`503` HTTP errors); Post-fix Run 2: **72.73% (80/110)** (`80/80` completed before hitting free-tier `500 RPD` cap on last 30 queries); pre-fix runs: **97.27% (107/110)** and **99.09% (109/110)** (`3` and `1` `503 UNAVAILABLE` spikes) |
@@ -120,6 +120,15 @@ Run the automated full-stack smoke check against running containers or live URLs
 ```bash
 uv run python -m scripts.e2e_fullstack_smoke --api-url http://127.0.0.1:8000 --web-url http://127.0.0.1:3000
 ```
+
+---
+
+## Known Limitations & Operational Scope
+
+- **Single-Owner Google OAuth Scope:** Live Gmail and Google Calendar writes require `DEMO_MODE=false`, `LIVE_TOOLS_ENABLED=true`, and `user_id == OWNER_USER_ID`. All public/guest sessions run cleanly in `[DEMO]` preview mode.
+- **Guardrail Scope:** Regex prompt-injection filtering (`core/guardrails.py`) is only a lightweight pre-filter and not a standalone security boundary; real defense-in-depth relies on `<untrusted_*>` XML framing, Pydantic argument validation, approval gates, and search citation stripping (`_enforce_citations` / `IncrementalCitationFilter`).
+- **Free-Tier Hosting & Quotas:** Hosted free-tier APIs (e.g., Render) may take up to ~50s to wake from idle sleep (`LandingPageClient` includes a retry banner), and Gemini free-tier routing enforces a `500 RPD` cap when handling high-volume bursts.
+- **Self-Authored Evaluation Corpus:** The `110`-query routing benchmark ([tests/evals_dataset.json](./tests/evals_dataset.json)) is self-authored; independent human inter-rater scoring (`tests/human_label_sample_30.json`) is ready via `scripts/eval_human_labels.py --score` pending manual annotation.
 
 ---
 

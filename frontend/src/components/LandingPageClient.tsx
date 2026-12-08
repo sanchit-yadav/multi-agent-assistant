@@ -38,8 +38,23 @@ export function LandingPageClient({
   const [meta, setMeta] = useState<MetaResponse | null>(initialMeta);
   const [health, setHealth] = useState<HealthResponse | null>(initialHealth);
   const [loadError, setLoadError] = useState<string | null>(initialError);
+  const [retrying, setRetrying] = useState(false);
   const [launchingDemo, setLaunchingDemo] = useState(false);
   const [demoError, setDemoError] = useState<string | null>(null);
+
+  async function refreshMetaAndHealth(): Promise<void> {
+    setRetrying(true);
+    try {
+      const [m, h] = await Promise.all([getClientMeta(), getClientHealth().catch(() => null)]);
+      setMeta(m);
+      setHealth(h);
+      setLoadError(null);
+    } catch (err) {
+      setLoadError(err instanceof Error ? err.message : "Failed to reach /meta endpoint.");
+    } finally {
+      setRetrying(false);
+    }
+  }
 
   useEffect(() => {
     if (meta) return;
@@ -83,14 +98,24 @@ export function LandingPageClient({
       {/* Hero Section */}
       <section className="mx-auto max-w-7xl px-4 pt-12 pb-16 sm:px-6 lg:px-8 lg:pt-20">
         {loadError && !meta && (
-          <div className="mb-8 flex items-start gap-3 rounded-xl border border-amber-500/40 bg-amber-500/10 p-4 text-sm text-amber-200">
-            <AlertTriangle className="h-5 w-5 shrink-0 text-amber-400" />
-            <div>
-              <p className="font-semibold">Backend metadata unavailable</p>
-              <p className="text-xs text-amber-200/80 mt-0.5">
-                {loadError} (Configured API URL: <code className="font-mono">{cfg.apiUrl}</code>)
-              </p>
+          <div className="mb-8 flex flex-wrap items-start justify-between gap-3 rounded-xl border border-amber-500/40 bg-amber-500/10 p-4 text-sm text-amber-200">
+            <div className="flex items-start gap-3">
+              <AlertTriangle className="h-5 w-5 shrink-0 text-amber-400" />
+              <div>
+                <p className="font-semibold">Backend metadata unavailable</p>
+                <p className="text-xs text-amber-200/80 mt-0.5">
+                  {loadError} (Configured API URL: <code className="font-mono">{cfg.apiUrl}</code>). Hosted free-tier APIs may take up to ~50s to wake from idle sleep.
+                </p>
+              </div>
             </div>
+            <button
+              type="button"
+              onClick={() => void refreshMetaAndHealth()}
+              disabled={retrying}
+              className="rounded-lg border border-amber-400/50 bg-amber-500/20 px-3 py-1.5 text-xs font-semibold text-amber-100 transition hover:bg-amber-500/30 disabled:opacity-60 cursor-pointer"
+            >
+              {retrying ? "Retrying..." : "Retry Connection"}
+            </button>
           </div>
         )}
 
