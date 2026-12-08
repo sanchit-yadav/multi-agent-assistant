@@ -45,7 +45,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up uv and Python 3.13
         uses: astral-sh/setup-uv@v5
@@ -133,7 +133,7 @@ jobs:
       NEXT_PUBLIC_DEMO_PROMPTS_JSON: '["Compare enterprise AI gateway patterns"]'
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Node.js 24
         uses: actions/setup-node@v4
@@ -177,7 +177,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up uv and Python 3.13
         uses: astral-sh/setup-uv@v5
@@ -253,7 +253,7 @@ jobs:
       NEXT_PUBLIC_API_URL: http://127.0.0.1:8000
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up uv and Python 3.13
         uses: astral-sh/setup-uv@v5
