@@ -45,7 +45,7 @@ jobs:
           uv run pytest --cov=core --cov=agents --cov=tools --cov=db --cov=api --cov-fail-under=80
 
       - name: Set up Node.js 24
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: "24"
           cache: npm
