@@ -45,6 +45,7 @@
    - `DATABASE_URL`, `POSTGRES_SSL_MODE=require`, `REDIS_URL`, `REDIS_SSL_CERT_REQS=required`, `QDRANT_URL`, `QDRANT_API_KEY`
    - `SUPABASE_URL`, `SUPABASE_ANON_KEY`, `SUPABASE_SERVICE_ROLE_KEY`, `OWNER_USER_ID`
    - `DEMO_MODE=true` (recommended for public portfolio demos)
+   - `LANGFUSE_PUBLIC_KEY`, `LANGFUSE_SECRET_KEY`, `LANGFUSE_HOST` (`https://cloud.langfuse.com` for EU or `https://us.cloud.langfuse.com` for US — optional server-side LLM tracing with `redact_pii`)
    - `SENTRY_DSN` *(optional — private data automatically scrubbed before send)*
 
 ### Step 5: Deploy Next.js Frontend on Vercel (`frontend/vercel.json`)
@@ -86,6 +87,10 @@ Because frontend (`vercel.app`) and API (`onrender.com`) run on two separate HTT
   - `https://<your-api>.onrender.com/health/live` (every 5 minutes — lightweight liveness)
   - `https://<your-api>.onrender.com/health/ready?strict=true` (checks Postgres, Redis, and Qdrant)
   - `https://<your-app>.vercel.app/`
+
+### Optional LLM Tracing (Langfuse Cloud)
+- Set `LANGFUSE_PUBLIC_KEY`, `LANGFUSE_SECRET_KEY`, and `LANGFUSE_HOST` (`https://cloud.langfuse.com` EU or `https://us.cloud.langfuse.com` US) on Render only — never expose them in Vercel `NEXT_PUBLIC_*` variables.
+- Leave `LANGSMITH_API_KEY` unset on Render unless intentionally enabled; [core/observability.py](../core/observability.py) runs `redact_pii()` on inputs/outputs/errors, propagates `environment`, `user_id`, `session_id`, and `request_id`, and flushes buffered spans on graceful shutdown.
 
 ### Optional Error Tracking (Sentry)
 - Set `SENTRY_DSN=<your-dsn>` and keep `SENTRY_SEND_DEFAULT_PII=false`.

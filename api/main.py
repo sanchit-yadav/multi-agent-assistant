@@ -34,7 +34,7 @@ from core.captcha import verify_turnstile_token
 from core.config import settings
 from core.guardrails import redact_pii, validate_user_input
 from core.logger import logger
-from core.observability import setup_error_tracking, shutdown_observability, trace_request
+from core.observability import setup_error_tracking, shutdown_observability, trace_request, update_trace_span
 from core.orchestrator import GraphExecutionError, run_graph, stream_graph
 from core.pydantic_schemas import (
     SESSION_ID_PATTERN,
@@ -604,7 +604,7 @@ async def chat(
         if request.timezone is not None:
             graph_kwargs["timezone"] = request.timezone
 
-        with trace_request("api.chat", user.user_id, request.session_id, clean):
+        with trace_request("api.chat", user.user_id, request.session_id, clean) as trace_span:
             try:
                 state = await run_graph(
                     clean,
@@ -633,6 +633,15 @@ async def chat(
                     )
                     await err_db.commit()
                 raise HTTPException(status_code=500, detail="Internal error while processing your request.")
+            update_trace_span(
+                trace_span,
+                output=state.get("agent_output", ""),
+                metadata={
+                    "agent": state.get("current_agent", ""),
+                    "provider": state.get("provider", ""),
+                    "collaborated": bool(state.get("collaborate", False)),
+                },
+            )
 
         primary_agent = state.get("current_agent", "research")
         step1_reply = state.get("step1_reply")
@@ -740,7 +749,7 @@ async def chat_stream(
             stream_kwargs["timezone"] = request.timezone
 
         try:
-            with trace_request("api.chat_stream", user.user_id, request.session_id, clean):
+            with trace_request("api.chat_stream", user.user_id, request.session_id, clean) as trace_span:
                 try:
                     async for event in stream_graph(
                         clean,
@@ -764,11 +773,21 @@ async def chat_stream(
                                         resolved=err.get("resolved", False),
                                     )
                                 await err_db.commit()
+                            update_trace_span(trace_span, error=event.get("detail", "Request processing failed."))
                             yield f"data: {json.dumps({'type': 'error', 'detail': event.get('detail', 'Request processing failed.')})}\n\n"
                             return
                         if event.get("type") == "done":
                             final_state = event.pop("state", None)
                             done_event = event
+                            update_trace_span(
+                                trace_span,
+                                output=(final_state or {}).get("agent_output", ""),
+                                metadata={
+                                    "agent": (final_state or {}).get("current_agent", ""),
+                                    "provider": event.get("provider", ""),
+                                    "collaborated": bool(event.get("collaborated", False)),
+                                },
+                            )
                             break
                         frame = f"data: {json.dumps(event)}\n\n"
                         if idem_rec_id is not None:

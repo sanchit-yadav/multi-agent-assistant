@@ -55,6 +55,98 @@ def test_observability_uses_langfuse_v4_and_redacts_pii(monkeypatch):
     observability.reset_langfuse_client()
 
 
+def test_langfuse_nested_agent_and_generation_telemetry_redacts_pii(monkeypatch):
+    from core import observability
+    from core.config import settings
+    from core.request_context import reset_request_context, set_request_context
+
+    observability.reset_langfuse_client()
+    monkeypatch.setattr(settings, "langfuse_public_key", "pk-test")
+    monkeypatch.setattr(settings, "langfuse_secret_key", "sk-test")
+    monkeypatch.setattr(settings, "langfuse_host", "https://cloud.langfuse.com")
+
+    obs_calls = []
+
+    class _ObsCM:
+        def __init__(self, kwargs):
+            self.kwargs = kwargs
+            self.updates = []
+            obs_calls.append(self)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def update(self, **kwargs):
+            self.updates.append(kwargs)
+
+    prop_calls = []
+
+    class _PropCM:
+        def __init__(self, kwargs):
+            prop_calls.append(kwargs)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    mock_client = MagicMock()
+    mock_client.start_as_current_observation.side_effect = lambda **kw: _ObsCM(kw)
+    mock_client.auth_check.return_value = True
+
+    async def _run():
+        ctx_tokens = set_request_context(request_id="req-lf-42", user_id="u-lf")
+        try:
+            with (
+                patch("langfuse.Langfuse", return_value=mock_client),
+                patch("langfuse.propagate_attributes", side_effect=lambda **kw: _PropCM(kw)),
+            ):
+                assert observability.check_langfuse_status() == "ok"
+
+                with observability.trace_request("api.chat", "u-lf", "s-lf", "Email bob@example.com") as root:
+                    async with observability.trace_agent_span("Email Agent", "Draft mail for bob@example.com") as ag_span:
+                        observability.trace_llm_generation(
+                            "agent.email.generation",
+                            {
+                                "model": settings.gemini_model,
+                                "provider": "gemini",
+                                "fallback_used": True,
+                                "tokens_estimated": False,
+                                "latency_ms": 120,
+                                "input_tokens": 50,
+                                "output_tokens": 25,
+                                "total_tokens": 75,
+                                "cost_usd": 0.00012,
+                            },
+                            input_text="Contact alice@example.com",
+                            output_text="Sent preview to +15559876543",
+                        )
+                        observability.update_trace_span(ag_span, output="Done for alice@example.com")
+                    observability.update_trace_span(root, output="Final reply to bob@example.com")
+        finally:
+            reset_request_context(ctx_tokens)
+
+    asyncio.run(_run())
+    assert prop_calls[0]["metadata"]["request_id"] == "req-lf-42"
+    assert obs_calls[0].kwargs["as_type"] == "span"
+    assert obs_calls[1].kwargs["as_type"] == "agent"
+    gen = obs_calls[2].kwargs
+    assert gen["as_type"] == "generation"
+    assert gen["model"] == settings.gemini_model
+    assert gen["usage_details"] == {"input": 50, "output": 25, "total": 75}
+    assert gen["cost_details"] == {"total": 0.00012}
+    assert gen["metadata"]["provider"] == "gemini"
+    assert gen["metadata"]["fallback_used"] is True
+    assert gen["metadata"]["request_id"] == "req-lf-42"
+    assert "alice@example.com" not in gen["input"]
+    assert "5559876543" not in gen["output"]
+    observability.reset_langfuse_client()
+
+
 def test_chat_and_stream_invoke_observability_tracing(monkeypatch):
     from api.main import app
 

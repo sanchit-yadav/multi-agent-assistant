@@ -2,11 +2,12 @@ import argparse
 import functools
 import os
 import time
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, asynccontextmanager, contextmanager
 
 from core.config import settings
 from core.guardrails import redact_pii
 from core.logger import logger
+from core.request_context import get_request_id
 
 _langfuse_client = None
 _langfuse_cfg: tuple[str, str, str] | None = None
@@ -132,6 +133,34 @@ def shutdown_observability():
             _langfuse_cfg = None
 
 
+def update_trace_span(
+    span,
+    *,
+    output: str | None = None,
+    error: Exception | str | None = None,
+    metadata: dict | None = None,
+) -> None:
+    """Safely update an active Langfuse observation while redacting PII."""
+    if span is None or not hasattr(span, "update"):
+        return
+    kwargs: dict = {}
+    if output is not None:
+        kwargs["output"] = redact_pii(str(output), max_len=settings.telemetry_input_max_len)
+    if error is not None:
+        err_text = redact_pii(str(error), max_len=settings.telemetry_error_max_len)
+        kwargs["level"] = "ERROR"
+        kwargs["status_message"] = err_text
+        kwargs["metadata"] = {**(metadata or {}), "error": True}
+    elif metadata:
+        kwargs["metadata"] = metadata
+    if not kwargs:
+        return
+    try:
+        span.update(**kwargs)
+    except Exception as exc:
+        logger.debug(f"Langfuse span update skipped: {exc}")
+
+
 @contextmanager
 def trace_request(name: str, user_id: str, session_id: str, input_text: str = ""):
     """Traces a request span using Langfuse Python SDK v4 with PII redaction."""
@@ -147,14 +176,107 @@ def trace_request(name: str, user_id: str, session_id: str, input_text: str = ""
         from langfuse import propagate_attributes
 
         obs = stack.enter_context(lf.start_as_current_observation(as_type="span", name=name, input=safe_input))
-        stack.enter_context(propagate_attributes(user_id=user_id, session_id=session_id, trace_name=name))
+        stack.enter_context(
+            propagate_attributes(
+                user_id=user_id,
+                session_id=session_id,
+                trace_name=name,
+                environment=settings.app_env,
+                metadata={"request_id": get_request_id()},
+            )
+        )
     except Exception as e:
         logger.warning(f"Langfuse tracing setup failed gracefully: {e}")
         stack.close()
         obs = None
 
     with stack:
-        yield obs
+        try:
+            yield obs
+        except Exception as exc:
+            update_trace_span(obs, error=exc)
+            raise
+
+
+@asynccontextmanager
+async def trace_agent_span(agent_name: str, user_message: str = ""):
+    """Async agent span wrapper for Langfuse v4 with PII redaction."""
+    lf = get_langfuse()
+    if lf is None:
+        yield None
+        return
+
+    safe_input = redact_pii(str(user_message), max_len=settings.telemetry_input_max_len)
+    start = time.perf_counter()
+    span = None
+    stack = ExitStack()
+    try:
+        span = stack.enter_context(
+            lf.start_as_current_observation(as_type="agent", name=agent_name, input=safe_input)
+        )
+    except Exception as exc:
+        logger.warning(f"Langfuse async agent span setup failed: {exc}")
+        stack.close()
+        span = None
+
+    with stack:
+        try:
+            yield span
+        except Exception as exc:
+            latency_ms = int((time.perf_counter() - start) * 1000)
+            update_trace_span(span, error=exc, metadata={"latency_ms": latency_ms})
+            raise
+
+
+def trace_llm_generation(
+    name: str,
+    telemetry: dict,
+    *,
+    input_text: str = "",
+    output_text: str = "",
+    metadata: dict | None = None,
+    error: Exception | str | None = None,
+) -> None:
+    """Record a nested Langfuse generation observation with model, usage_details, and cost_details."""
+    lf = get_langfuse()
+    if lf is None:
+        return
+    safe_in = redact_pii(input_text, max_len=settings.telemetry_input_max_len)
+    safe_out = (
+        redact_pii(str(error), max_len=settings.telemetry_error_max_len)
+        if error is not None
+        else redact_pii(output_text, max_len=settings.telemetry_input_max_len)
+    )
+    in_tok = int(telemetry.get("input_tokens", 0))
+    out_tok = int(telemetry.get("output_tokens", 0))
+    tot_tok = int(telemetry.get("total_tokens", in_tok + out_tok))
+    cost_usd = float(telemetry.get("cost_usd", 0.0))
+    obs_meta = {
+        "provider": telemetry.get("provider", "unknown"),
+        "fallback_used": bool(telemetry.get("fallback_used", False)),
+        "tokens_estimated": bool(telemetry.get("tokens_estimated", True)),
+        "latency_ms": int(telemetry.get("latency_ms", 0)),
+        "request_id": get_request_id(),
+        **(metadata or {}),
+    }
+    try:
+        kwargs: dict = {
+            "as_type": "generation",
+            "name": name,
+            "model": telemetry.get("model"),
+            "input": safe_in,
+            "output": safe_out,
+            "usage_details": {"input": in_tok, "output": out_tok, "total": tot_tok},
+            "cost_details": {"total": cost_usd},
+            "metadata": obs_meta,
+        }
+        if error is not None:
+            kwargs["level"] = "ERROR"
+            kwargs["status_message"] = safe_out
+        with lf.start_as_current_observation(**kwargs):
+            pass
+    except Exception as exc:
+        logger.debug(f"Langfuse generation log skipped: {exc}")
 
 
 def trace_agent_call(agent_name: str):
@@ -173,7 +295,7 @@ def trace_agent_call(agent_name: str):
 
             try:
                 with lf.start_as_current_observation(
-                    as_type="span", name=agent_name, input=safe_input
+                    as_type="agent", name=agent_name, input=safe_input
                 ) as span:
                     try:
                         result = func(*args, **kwargs)
@@ -286,14 +408,32 @@ def check_models_live() -> dict[str, str]:
     return status
 
 
+def check_langfuse_status() -> str:
+    """Verify configured Langfuse client credentials via auth_check()."""
+    lf = get_langfuse()
+    if lf is None:
+        return "disabled (set LANGFUSE_PUBLIC_KEY and LANGFUSE_SECRET_KEY)"
+    try:
+        ok = lf.auth_check()
+        return "ok" if ok else "error: auth_check returned false"
+    except Exception as exc:
+        return f"error: {str(exc)[:80]}"
+
+
 setup_langsmith()
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Observability and model health checks")
     parser.add_argument("--check-models", action="store_true", help="Probe configured Groq and Gemini models")
+    parser.add_argument("--check-langfuse", action="store_true", help="Verify Langfuse credentials via auth_check")
     parsed = parser.parse_args()
     if parsed.check_models:
         results = check_models_live()
         print(results)
         if any(v != "ok" for v in results.values()):
+            raise SystemExit(1)
+    if parsed.check_langfuse:
+        status_msg = check_langfuse_status()
+        print({"langfuse": status_msg})
+        if status_msg.startswith("error"):
             raise SystemExit(1)

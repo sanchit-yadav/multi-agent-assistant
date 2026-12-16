@@ -14,7 +14,7 @@ from langgraph.graph import END, StateGraph
 
 from core.config import settings
 from core.logger import logger
-from core.observability import extract_token_usage
+from core.observability import extract_token_usage, trace_agent_span, trace_llm_generation, update_trace_span
 from core.pydantic_schemas import RoutingDecision
 from core.resilience import get_groq_circuit_breaker
 from db.postgres import AsyncSessionLocal, load_recent_messages
@@ -340,6 +340,13 @@ def router_node(state: AgentState, config: RunnableConfig | None = None) -> dict
             breaker.record_success()
             lat = int((time.perf_counter() - t0) * 1000)
             telem = _make_router_telemetry("groq", usage, lat, fallback_used=False, success=True)
+            trace_llm_generation(
+                "router.groq",
+                telem,
+                input_text=state["user_input"],
+                output_text=f"{decision.agent} (collaborate={decision.collaborate}, next={decision.next_agent})",
+                metadata={"mode": mode, "reason": decision.reason},
+            )
             return _build_routing_delta(decision, "groq", [], config, telemetry_entry=telem)
         except Exception as exc:
             breaker.record_failure()
@@ -362,6 +369,13 @@ def router_node(state: AgentState, config: RunnableConfig | None = None) -> dict
         )
         lat = int((time.perf_counter() - t0) * 1000)
         telem = _make_router_telemetry("gemini", usage, lat, fallback_used=True, success=True)
+        trace_llm_generation(
+            "router.gemini",
+            telem,
+            input_text=state["user_input"],
+            output_text=f"{decision.agent} (collaborate={decision.collaborate}, next={decision.next_agent})",
+            metadata={"mode": mode, "reason": decision.reason},
+        )
         err_entry = {
             "agent": "orchestrator",
             "provider": "groq",
@@ -373,7 +387,15 @@ def router_node(state: AgentState, config: RunnableConfig | None = None) -> dict
     except Exception as gem_err:
         logger.error(f"Gemini routing fallback failed: {gem_err}")
         lat = int((time.perf_counter() - t0) * 1000)
-        return _routing_failure_result(groq_err, gem_err, lat)
+        res = _routing_failure_result(groq_err, gem_err, lat)
+        trace_llm_generation(
+            "router.failed",
+            res["telemetry"][0],
+            input_text=state["user_input"],
+            error=res["error"],
+            metadata={"mode": mode},
+        )
+        return res
 
 
 async def _load_agent_context(
@@ -521,14 +543,20 @@ async def _run_agent(
     t0 = time.perf_counter()
     try:
         if _should_use_native_async(agent):
-            reply = await _acall_agent_chat(
-                agent,
-                prompt,
-                semantic_context,
-                _thread_sink if raw_sink is not None else None,
-                timezone,
-                step_num,
-            )
+            async with trace_agent_span(label, prompt) as span:
+                reply = await _acall_agent_chat(
+                    agent,
+                    prompt,
+                    semantic_context,
+                    _thread_sink if raw_sink is not None else None,
+                    timezone,
+                    step_num,
+                )
+                update_trace_span(
+                    span,
+                    output=reply,
+                    metadata={"latency_ms": int((time.perf_counter() - t0) * 1000), "step": step_num},
+                )
         else:
             # Legacy sync-only fakes/subclasses are offloaded to a worker thread.
             reply = await asyncio.to_thread(
@@ -553,6 +581,13 @@ async def _run_agent(
                 "resolved": False,
             })
         telem = _make_agent_telemetry(agent, prompt, "", latency_ms, new_errors, success=False)
+        trace_llm_generation(
+            f"agent.{agent.agent_key}.generation",
+            telem,
+            input_text=prompt,
+            error=exc,
+            metadata={"step": step_num},
+        )
         return {
             "error": str(exc),
             "errors": new_errors,
@@ -575,6 +610,13 @@ async def _run_agent(
     new_errors = list(getattr(agent, "errors", []) or [])
     new_pending = list(getattr(agent, "pending_actions", []) or [])
     telem = _make_agent_telemetry(agent, prompt, reply, latency_ms, new_errors, success=True)
+    trace_llm_generation(
+        f"agent.{agent.agent_key}.generation",
+        telem,
+        input_text=prompt,
+        output_text=reply,
+        metadata={"step": step_num, "pending_actions": len(new_pending)},
+    )
 
     if raw_sink is not None:
         _thread_sink({"type": "step_end", "step": step_num, "agent": agent.agent_key, "reply": reply})
@@ -680,6 +722,13 @@ async def router_async_node(state: AgentState, config: RunnableConfig | None = N
             breaker.record_success()
             lat = int((time.perf_counter() - t0) * 1000)
             telem = _make_router_telemetry("groq", usage, lat, fallback_used=False, success=True)
+            trace_llm_generation(
+                "router.groq",
+                telem,
+                input_text=state["user_input"],
+                output_text=f"{decision.agent} (collaborate={decision.collaborate}, next={decision.next_agent})",
+                metadata={"mode": mode, "reason": decision.reason},
+            )
             return _build_routing_delta(decision, "groq", [], config, telemetry_entry=telem)
         except Exception as exc:
             breaker.record_failure()
@@ -702,6 +751,13 @@ async def router_async_node(state: AgentState, config: RunnableConfig | None = N
         )
         lat = int((time.perf_counter() - t0) * 1000)
         telem = _make_router_telemetry("gemini", usage, lat, fallback_used=True, success=True)
+        trace_llm_generation(
+            "router.gemini",
+            telem,
+            input_text=state["user_input"],
+            output_text=f"{decision.agent} (collaborate={decision.collaborate}, next={decision.next_agent})",
+            metadata={"mode": mode, "reason": decision.reason},
+        )
         err_entry = {
             "agent": "orchestrator",
             "provider": "groq",
@@ -713,7 +769,15 @@ async def router_async_node(state: AgentState, config: RunnableConfig | None = N
     except Exception as gem_err:
         logger.error(f"Gemini routing fallback failed: {gem_err}")
         lat = int((time.perf_counter() - t0) * 1000)
-        return _routing_failure_result(groq_err, gem_err, lat)
+        res = _routing_failure_result(groq_err, gem_err, lat)
+        trace_llm_generation(
+            "router.failed",
+            res["telemetry"][0],
+            input_text=state["user_input"],
+            error=res["error"],
+            metadata={"mode": mode},
+        )
+        return res
 
 
 def build_graph():
