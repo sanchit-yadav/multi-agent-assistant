@@ -2,6 +2,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/re
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ApprovalCard } from "@/components/ApprovalCard";
 import { LandingPageClient } from "@/components/LandingPageClient";
+import { MarkdownText } from "@/components/MarkdownText";
 import type { MetaResponse, PendingActionOut } from "@/lib/types";
 
 afterEach(() => {
@@ -107,5 +108,37 @@ describe("UI components driven by /meta", () => {
     expect(screen.getByText("SIMULATED [DEMO]")).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: /Approve/i }));
     await waitFor(() => expect(onApprove).toHaveBeenCalledWith("act-42"));
+  });
+
+  it("renders Markdown tables, headings, lists, dividers, and code cleanly without raw pipes", () => {
+    const sample = [
+      "### Summary",
+      "Key **points** with *emphasis*.",
+      "",
+      "- Item one",
+      "- Item two",
+      "",
+      "---",
+      "",
+      "| Model | Role |",
+      "| --- | --- |",
+      "| Groq | Primary |",
+      "| Gemini | Fallback |",
+      "",
+      "```python",
+      "print('ok')",
+      "```",
+    ].join("\n");
+
+    const { container } = render(<MarkdownText content={sample} />);
+    expect(screen.getByText("Summary")).toBeTruthy();
+    expect(screen.getByText("points")).toBeTruthy();
+    expect(screen.getByText("emphasis")).toBeTruthy();
+    expect(container.querySelectorAll("ul li")).toHaveLength(2);
+    expect(container.querySelector("hr")).toBeTruthy();
+    expect(container.querySelector("table")).toBeTruthy();
+    expect(screen.getByText("Primary")).toBeTruthy();
+    expect(screen.queryByText(/\| --- \|/)).toBeNull();
+    expect(container.querySelector("pre code")?.textContent).toContain("print('ok')");
   });
 });

@@ -108,7 +108,7 @@ export function WorkspaceClient({ initialMeta }: WorkspaceClientProps) {
 
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>("approvals");
   const [showSidebarMobile, setShowSidebarMobile] = useState(false);
-  const [showInspector, setShowInspector] = useState(true);
+  const [showInspector, setShowInspector] = useState(false);
 
   const agentByKey = useMemo(() => {
     const map = new Map<string, { label: string; icon: string }>();
@@ -676,8 +676,8 @@ export function WorkspaceClient({ initialMeta }: WorkspaceClientProps) {
         )}
 
         {/* Messages Viewport */}
-        <div className="flex-1 overflow-y-auto px-4 py-6 sm:px-6">
-          <div className="mx-auto max-w-3xl space-y-5">
+        <div className="flex-1 overflow-y-auto px-4 py-6 sm:px-8">
+          <div className={`mx-auto space-y-5 transition-all ${showInspector ? "max-w-3xl" : "max-w-5xl"}`}>
             {loadingMessages ? (
               <div className="py-12 text-center text-xs font-mono text-slate-500">
                 Loading thread messages...
@@ -730,10 +730,10 @@ export function WorkspaceClient({ initialMeta }: WorkspaceClientProps) {
                     )}
 
                     <div
-                      className={`max-w-[90%] rounded-2xl px-4 py-3 ${
+                      className={`rounded-2xl ${
                         isUser
-                          ? "bg-cyan-500/15 border border-cyan-500/30 text-slate-100 text-sm"
-                          : "surface-card w-full"
+                          ? "max-w-[85%] bg-cyan-500/15 border border-cyan-500/30 px-4 py-3 text-slate-100 text-sm"
+                          : "surface-card w-full px-5 py-4"
                       }`}
                     >
                       {isUser ? (
@@ -770,8 +770,8 @@ export function WorkspaceClient({ initialMeta }: WorkspaceClientProps) {
         </div>
 
         {/* Error Toast + Composer */}
-        <div className="border-t border-slate-800/80 bg-[#080c17] px-4 py-3 sm:px-6">
-          <div className="mx-auto max-w-3xl space-y-2">
+        <div className="border-t border-slate-800/80 bg-[#080c17] px-4 py-3 sm:px-8">
+          <div className={`mx-auto space-y-2 transition-all ${showInspector ? "max-w-3xl" : "max-w-5xl"}`}>
             {chatError && (
               <div className="flex items-center gap-2 rounded-xl border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-200">
                 <AlertTriangle className="h-4 w-4 shrink-0 text-rose-400" />

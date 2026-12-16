@@ -33,7 +33,11 @@ test.describe("Multi-Agent Assistant End-to-End Flow (Mocked Backend)", () => {
     await expect(page.getByText("[DEMO] Simulated email queued for team@example.com.").first()).toBeVisible();
     await expect(page.getByText("executed").first()).toBeVisible();
 
-    // 4. Inspect telemetry quotas & action logs in Operations Console
+    // 4. Open Operations Console (closed by default) and inspect telemetry quotas & action logs
+    await expect(page.getByText("Operations Console")).toBeHidden();
+    await page.getByRole("button", { name: /Console/i }).click();
+    await expect(page.getByText("Operations Console")).toBeVisible();
+
     await page.getByRole("button", { name: "Quotas" }).click();
     await expect(page.getByText("Daily Spending Quotas")).toBeVisible();
     await expect(page.getByText("llm_calls")).toBeVisible();

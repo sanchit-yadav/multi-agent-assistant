@@ -8,9 +8,10 @@ if (fs.existsSync(staticSrc)) {
   fs.cpSync(staticSrc, staticDst, { recursive: true, force: true });
 }
 
+const port = process.env.E2E_PORT || "3100";
 const child = spawn(process.execPath, [".next/standalone/server.js"], {
   stdio: "inherit",
-  env: { ...process.env, PORT: "3000", HOSTNAME: "127.0.0.1" },
+  env: { ...process.env, PORT: port, HOSTNAME: "127.0.0.1" },
 });
 
 const stop = (sig) => {
