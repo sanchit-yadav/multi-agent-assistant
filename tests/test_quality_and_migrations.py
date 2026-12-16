@@ -290,6 +290,58 @@ def test_alembic_upgrade_head_creates_all_tables(tmp_path):
     command.check(cfg)
 
 
+def test_alembic_upgrade_head_handles_pre_alembic_create_all_schema(tmp_path):
+    from alembic.config import Config
+    from sqlalchemy import create_engine, inspect, text
+
+    from alembic import command
+    from db.postgres import Base
+
+    db_file = tmp_path / "pre_alembic_full.db"
+    sync_engine = create_engine(f"sqlite:///{db_file.as_posix()}")
+    Base.metadata.create_all(sync_engine)
+    sync_engine.dispose()
+
+    cfg = Config("alembic.ini")
+    cfg.set_main_option("sqlalchemy.url", f"sqlite+aiosqlite:///{db_file.as_posix()}")
+
+    command.upgrade(cfg, "head")
+
+    verify_engine = create_engine(f"sqlite:///{db_file.as_posix()}")
+    with verify_engine.connect() as conn:
+        assert "alembic_version" in set(inspect(conn).get_table_names())
+        version = conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
+        assert version == "0003_audit_and_idempotency"
+    verify_engine.dispose()
+    command.check(cfg)
+
+
+def test_alembic_upgrade_head_handles_partial_v1_schema_without_version_table(tmp_path):
+    from alembic.config import Config
+    from sqlalchemy import create_engine, text
+
+    from alembic import command
+
+    db_file = tmp_path / "pre_alembic_v1.db"
+    cfg = Config("alembic.ini")
+    cfg.set_main_option("sqlalchemy.url", f"sqlite+aiosqlite:///{db_file.as_posix()}")
+
+    command.upgrade(cfg, "0001_initial_schema")
+    sync_engine = create_engine(f"sqlite:///{db_file.as_posix()}")
+    with sync_engine.begin() as conn:
+        conn.execute(text("DROP TABLE alembic_version"))
+    sync_engine.dispose()
+
+    command.upgrade(cfg, "head")
+
+    verify_engine = create_engine(f"sqlite:///{db_file.as_posix()}")
+    with verify_engine.connect() as conn:
+        version = conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
+        assert version == "0003_audit_and_idempotency"
+    verify_engine.dispose()
+    command.check(cfg)
+
+
 def test_logs_and_approvals_pagination_offset(monkeypatch):
     from api.main import app
     from db.postgres import ActionLog, AsyncSessionLocal, ErrorLog
